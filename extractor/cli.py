@@ -610,6 +610,12 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Compare against a saved diagnosis baseline ('latest', 'latest_healthy', investigation_id, or JSON path)")
     dx_p.add_argument("--refresh", dest="refresh", action="store_true", default=False,
                       help="Bypass saved remote collected bundles and force fresh target collection")
+    dx_p.add_argument("--focus-file", "--focus", dest="focus_file", type=str, default=None,
+                      help="Path to a YAML (.yaml/.yml) or JSON focus selection file for routine buffer/thread diagnosis")
+    dx_p.add_argument("--focus-buffer", dest="focus_buffers", action="append", default=None,
+                      help="Target C/C++ buffer or symbol expression to focus on (repeatable, e.g. 'gpMem->buffers[9]')")
+    dx_p.add_argument("--focus-tid", dest="focus_tids", action="append", type=int, default=None,
+                      help="Target live thread ID (TID) to focus on (repeatable)")
 
     from .skill_cli import add_parsers as _add_skill_parsers, dispatch as _skill_dispatch
     _add_skill_parsers(subparsers)
@@ -1965,8 +1971,33 @@ def main():
         except SymptomFieldError as exc:
             print(f"error: {exc}", file=sys.stderr)
             sys.exit(2)
+        focus_selection = None
+        eff_debug_image = args.debug_image
+        eff_symptom = args.symptom
+        eff_time_limit_s = args.time_limit_s
+        if args.focus_file or args.focus_buffers or args.focus_tids:
+            from .preflight_focus import FocusSelectionError, build_focus_selection_from_inputs
+            try:
+                focus_selection, file_defaults = build_focus_selection_from_inputs(
+                    args.pid,
+                    debug_image=eff_debug_image,
+                    target=remote_target,
+                    focus_file=args.focus_file,
+                    focus_buffers=args.focus_buffers,
+                    focus_tids=args.focus_tids,
+                    selection_origin="cli",
+                )
+            except FocusSelectionError as exc:
+                print(f"error: {exc.code}: {exc}", file=sys.stderr)
+                sys.exit(2)
+            if not eff_debug_image and file_defaults.get("debug_image"):
+                eff_debug_image = str(file_defaults["debug_image"])
+            if not eff_symptom and file_defaults.get("symptom"):
+                eff_symptom = str(file_defaults["symptom"])
+            if eff_time_limit_s is None and file_defaults.get("time_limit_s") is not None:
+                eff_time_limit_s = float(file_defaults["time_limit_s"])
         result, summary = diagnose_with_summary(
-            args.pid, debug_image=args.debug_image, symptom=args.symptom, time_limit_s=args.time_limit_s,
+            args.pid, debug_image=eff_debug_image, symptom=eff_symptom, time_limit_s=eff_time_limit_s,
             engine=ExpertDiagnosticEngine(corpus_dir=os.path.abspath(args.corpus)), lang=args.lang,
             target=remote_target, symptom_fields=symptom_fields,
             default_check_budget_s=args.default_check_budget_s, default_check_max_s=args.default_check_max_s,
@@ -1974,6 +2005,7 @@ def main():
             resume_investigation_id=args.resume_investigation_id,
             continue_collected_only=args.continue_collected_only,
             compare_baseline=args.compare_baseline,
+            focus_selection=focus_selection,
         )
         if args.json:
             result["human_summary"] = summary

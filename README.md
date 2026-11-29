@@ -146,7 +146,7 @@ questions, runs the follow-ups in the skill. The commands and the MCP tool each 
 | Step | MCP tool | Command |
 | :--- | :--- | :--- |
 | find the PID by name | `runtime_target_connect(process_name=...)` | `dynamic-state find-process NAME` |
-| diagnose (symptom, structured symptom fields, remote, language) | `runtime_diagnose_process` | `dynamic-state diagnose -p PID [--symptom ...] [--symptom-kind ...] [--host ...] [--lang ko\|en] --json` |
+| diagnose (symptom, focus YAML/buffers/TIDs, remote, language) | `runtime_diagnose_process` | `dynamic-state diagnose -p PID [--focus-file FILE] [--focus-buffer EXPR] [--focus-tid TID] [--symptom ...] [--host ...] [--lang ko\|en] --json` |
 | export the report (Markdown, HTML, JSON) | `runtime_export_incident_report` | `dynamic-state export-report -p PID -d ELF -o r.md --report-html r.html --report-json r.json` |
 | thread call stacks, lock cycles | `runtime_inspect_thread_callstack_and_locks` | `dynamic-state callstacks -p PID -d ELF` |
 | heap leak candidates | `runtime_heap_leak_candidates` | `dynamic-state heap-leaks -p PID -d ELF` |
@@ -173,6 +173,32 @@ Limits are the ones in [Supported targets and known limits](#supported-targets-a
 Narrower tools for follow-up (MCP): `runtime_heap_owner_lookup` (address to owning variable), `runtime_heap_leak_candidates`
 (in-use chunks no root reaches), `runtime_inspect_thread_callstack_and_locks`, `runtime_eval_memory_path`, and others.
 Call `runtime_get_playbook` for how an agent should use them.
+
+## Focused diagnosis (YAML, CLI & MCP)
+
+To target specific C/C++ buffers, memory pool slots, or live thread TIDs—either ad-hoc or via a reusable YAML/JSON file for routine checks—pass focus options to the CLI, MCP, or Web UI preflight:
+
+```yaml
+# routine_pool_check.yaml
+symptom: "buffer pool ownership check"
+debug_image: "/path/to/app.debug"
+time_limit_s: 20
+buffers:
+  - gpMem->buffers[9]
+threads:
+  - 12345
+```
+
+<!-- check: skip (illustrative PID and YAML path; verified by tests/test_cli_mcp_focus_yaml.py) -->
+```bash
+# Routine check from a YAML/JSON file
+dynamic-state diagnose -p 1234 --focus-file routine_pool_check.yaml --json
+
+# Ad-hoc buffer and thread focus via repeatable flags
+dynamic-state diagnose -p 1234 -d ./app.debug --focus-buffer "gpMem->buffers[9]" --focus-tid 12345 --json
+```
+
+The same options are exposed on MCP `runtime_diagnose_process` (`focus_file`, `focus_buffers`, `focus_tids`, `focus_selection`). Raw hex addresses (`0x...`) and `STATIC_ONLY` entries are rejected fail-closed, and live executable GNU Build IDs are verified independently from companion ELFs before issuing authoritative capture receipts. See [docs/FOCUS_DIAGNOSIS_GUIDE.md](docs/FOCUS_DIAGNOSIS_GUIDE.md) for the full YAML schema and concrete use cases.
 
 ## Embedded and remote targets
 
@@ -267,6 +293,7 @@ and installs the package into a fresh venv and runs the commands in this README 
 
 - [skills/diagnose-process/SKILL.md](skills/diagnose-process/SKILL.md): the agent workflow for MCP and for shell-only agents (single source for the MCP instructions and playbook; install: [Agents without MCP](#agents-without-mcp-the-skill))
 - [docs/PRACTICAL_PLAYBOOK_KO.md](docs/PRACTICAL_PLAYBOOK_KO.md): practical playbook (Korean)
+- [docs/FOCUS_DIAGNOSIS_GUIDE.md](docs/FOCUS_DIAGNOSIS_GUIDE.md): focused diagnosis guide (routine YAML files, CLI/MCP options, use cases, fail-closed identity policy)
 - [docs/PROCESS_HEALTH_INVESTIGATION_SKILL.md](docs/PROCESS_HEALTH_INVESTIGATION_SKILL.md), [docs/PROCESS_HEALTH_INVESTIGATION_KNOWLEDGE.md](docs/PROCESS_HEALTH_INVESTIGATION_KNOWLEDGE.md): investigation method and tool semantics
 - [target/collector/README.md](target/collector/README.md): the target-side collector
 

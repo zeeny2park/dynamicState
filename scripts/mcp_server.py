@@ -809,6 +809,10 @@ def runtime_diagnose_process(
     continue_collected_only: bool = False,
     force_fresh: bool = False,
     compare_baseline: Optional[str] = None,
+    focus_selection: Optional[Dict[str, Any]] = None,
+    focus_file: Optional[str] = None,
+    focus_buffers: Optional[List[str]] = None,
+    focus_tids: Optional[List[int]] = None,
 ) -> str:
     """Diagnose a live Linux process end to end in ONE call and return the final verdict.
 
@@ -859,6 +863,10 @@ def runtime_diagnose_process(
         symptom_duration: Optional free text, how long it has been going on (e.g. '3 hours').
         affected_area: Optional: memory, threads, cpu, locks, files, network, state or other.
         related_objects: Optional list of function / variable / lock names the user associates with the problem.
+        focus_selection: Optional focus selection dict targeting specific runtime buffers/pools/threads.
+        focus_file: Optional path on THIS machine to a routine YAML (.yaml/.yml) or JSON focus configuration file.
+        focus_buffers: Optional list of C/C++ buffer or symbol expressions to inspect (e.g. ['gpMem->buffers[9]']).
+        focus_tids: Optional list of live thread IDs (TIDs) to inspect.
         For a remote target 'debug_image' is REQUIRED: the matching UNSTRIPPED ELF (with DWARF) of the target
         program, on this machine. Without it the result is INCONCLUSIVE with 'missing_debug_image' in
         not_covered; ask the user for it. An unreachable host gives INCONCLUSIVE with 'target_unreachable'.
@@ -889,8 +897,33 @@ def runtime_diagnose_process(
                 "related_objects": related_objects})
         except SymptomFieldError as exc:
             return _format_watch_result({"success": False, "error": str(exc), "error_code": "INVALID_PARAM"})
+        eff_focus_selection = None
+        eff_debug_image = debug_image
+        eff_symptom = symptom
+        eff_time_limit_s = time_limit_s
+        if focus_selection is not None or focus_file or focus_buffers or focus_tids:
+            from extractor.preflight_focus import FocusSelectionError, build_focus_selection_from_inputs
+            try:
+                eff_focus_selection, file_defaults = build_focus_selection_from_inputs(
+                    pid,
+                    debug_image=eff_debug_image,
+                    target=remote_target,
+                    focus_file=focus_file,
+                    focus_selection=focus_selection,
+                    focus_buffers=focus_buffers,
+                    focus_tids=focus_tids,
+                    selection_origin="mcp",
+                )
+            except FocusSelectionError as exc:
+                return _format_watch_result({"success": False, "error": f"{exc.code}: {exc}", "error_code": "INVALID_PARAM"})
+            if not eff_debug_image and file_defaults.get("debug_image"):
+                eff_debug_image = str(file_defaults["debug_image"])
+            if not eff_symptom and file_defaults.get("symptom"):
+                eff_symptom = str(file_defaults["symptom"])
+            if eff_time_limit_s is None and file_defaults.get("time_limit_s") is not None:
+                eff_time_limit_s = float(file_defaults["time_limit_s"])
         out, summary = diagnose_with_summary(
-            pid, debug_image=debug_image, symptom=symptom, time_limit_s=time_limit_s,
+            pid, debug_image=eff_debug_image, symptom=eff_symptom, time_limit_s=eff_time_limit_s,
             engine=runtime.expert_diagnostic_engine, lang=lang, target=remote_target,
             symptom_fields=symptom_fields, default_check_budget_s=default_check_budget_s,
             default_check_max_s=default_check_max_s, enable_tracing=enable_tracing,
@@ -898,6 +931,7 @@ def runtime_diagnose_process(
             continue_collected_only=bool(continue_collected_only),
             force_fresh=bool(force_fresh),
             compare_baseline=compare_baseline,
+            focus_selection=eff_focus_selection,
         )
         out["human_summary"] = summary
         return _format_watch_result(out)
