@@ -814,6 +814,13 @@ class RuntimeEvidenceProvider:
                 ev_records.append(rec)
                 return {"status": "BUDGET_EXHAUSTED", "error": reason}, ev_records
 
+        _active_tx = (
+            self.adapter.get_active_capture_transaction(pid)
+            if hasattr(self.adapter, "get_active_capture_transaction")
+            else None
+        )
+        _tx_b0 = int(getattr(_active_tx, "physical_bytes_read", 0) or 0) if _active_tx is not None else 0
+        _tx_o0 = int(getattr(_active_tx, "physical_reads_count", 0) or 0) if _active_tx is not None else 0
         _mb0 = int(getattr(self.adapter, "physical_bytes_read", 0) or 0)
         _mo0 = int(getattr(self.adapter, "physical_reads_count", 0) or 0)
         _rc0 = int(getattr(self.adapter, "remote_command_count", 0) or 0)
@@ -824,8 +831,12 @@ class RuntimeEvidenceProvider:
                 expressions=[expression],
                 adapter=self.adapter,
             )
-            _d_measured = max(0, int(getattr(self.adapter, "physical_bytes_read", 0) or 0) - _mb0)
-            _d_ops = max(0, int(getattr(self.adapter, "physical_reads_count", 0) or 0) - _mo0)
+            if _active_tx is not None:
+                _d_measured = max(0, int(getattr(_active_tx, "physical_bytes_read", 0) or 0) - _tx_b0)
+                _d_ops = max(0, int(getattr(_active_tx, "physical_reads_count", 0) or 0) - _tx_o0)
+            else:
+                _d_measured = max(0, int(getattr(self.adapter, "physical_bytes_read", 0) or 0) - _mb0)
+                _d_ops = max(0, int(getattr(self.adapter, "physical_reads_count", 0) or 0) - _mo0)
             _d_rcmd = max(0, int(getattr(self.adapter, "remote_command_count", 0) or 0) - _rc0)
 
             results = res.get("results", [])
@@ -1387,15 +1398,28 @@ class RuntimeEvidenceProvider:
             raw_k = f"{session_id or 'sess'}:{epoch_id}:{focus_digest}:{kind}:{target_label}"
             return f"ev_focus_{_hl.sha256(raw_k.encode('utf-8')).hexdigest()[:12]}"
 
+        from .preflight_focus import verify_focus_target_identity
+
         tx_measured_bytes_total = 0
         tx_measured_ops_total = 0
         issued_receipts: List[Any] = []
         rec_receipt_by_id: Dict[str, Any] = {}
+        tx_rejection_reason: Optional[str] = None
+        verified_tx_identity: Optional[Dict[str, Any]] = None
+        can_issue_receipts = bool(allow_receipts)
         eff_tx_sid = ledger_session_id or session_id or f"focus_{pid}"
         eff_bid = companion_build_id or dbg_meta.get("build_id")
 
+        def _invalidate_pid_cache() -> None:
+            stale_keys = [
+                k for k in list(self._focus_epoch_cache.keys())
+                if isinstance(k, tuple) and len(k) >= 1 and isinstance(k[0], tuple) and len(k[0]) >= 2 and k[0][1] == int(pid)
+            ]
+            for sk in stale_keys:
+                self._focus_epoch_cache.pop(sk, None)
+
         def _begin_obs_tx(tag: str) -> Any:
-            if not allow_receipts or not hasattr(self.adapter, "begin_capture_transaction"):
+            if not hasattr(self.adapter, "begin_capture_transaction"):
                 return None
             try:
                 return self.adapter.begin_capture_transaction(
@@ -1408,40 +1432,83 @@ class RuntimeEvidenceProvider:
             except Exception:
                 return None
 
-        def _finish_obs_tx(tx: Any) -> Tuple[Any, int, int]:
-            nonlocal tx_measured_bytes_total, tx_measured_ops_total
+        def _finish_obs_tx(tx: Any) -> Tuple[Any, int, int, Optional[str], Optional[Dict[str, Any]]]:
+            nonlocal tx_measured_bytes_total, tx_measured_ops_total, tx_rejection_reason, can_issue_receipts, verified_tx_identity
             if tx is None:
-                return None, 0, 0
+                return None, 0, 0, None, verified_tx_identity
+            tx_id = getattr(tx, "transaction_id", None)
             tb = int(getattr(tx, "physical_bytes_read", 0) or 0)
             to = int(getattr(tx, "physical_reads_count", 0) or 0)
             tx_measured_bytes_total += tb
             tx_measured_ops_total += to
-            if tb > 0 and to > 0:
+
+            if not can_issue_receipts:
                 try:
-                    committed = self.adapter.commit_capture_transaction(tx)
-                    if hasattr(self.adapter, "issue_live_receipt_for_session"):
-                        rcpt = self.adapter.issue_live_receipt_for_session(
-                            session_id=eff_tx_sid,
-                            pid=int(pid),
-                            snapshot_binding=committed.snapshot_binding,
-                            companion_build_id=eff_bid,
-                            transaction=committed,
-                        )
-                        if rcpt is not None:
-                            issued_receipts.append(rcpt)
-                        return rcpt, tb, to
+                    self.adapter.rollback_capture_transaction(
+                        tx, tx_rejection_reason or "Receipt issuance prohibited by target identity policy"
+                    )
                 except Exception:
-                    try:
-                        self.adapter.rollback_capture_transaction(tx, "Focus observation transaction commit failed")
-                    except Exception:
-                        pass
-                    return None, tb, to
-            else:
+                    pass
+                return None, tb, to, tx_id, verified_tx_identity
+
+            if tb <= 0 or to <= 0:
                 try:
                     self.adapter.rollback_capture_transaction(tx, "No adapter-measured physical reads executed")
                 except Exception:
                     pass
-            return None, tb, to
+                return None, tb, to, tx_id, verified_tx_identity
+
+            # Phase 1.2-B: Revalidate live target identity at the transaction commit boundary (fail-closed)
+            id_ok, id_reason, id_snap = verify_focus_target_identity(
+                self.adapter,
+                int(pid),
+                focus_selection,
+                companion_elf,
+                companion_build_id=companion_build_id,
+                force_live=True,
+            )
+            if id_ok and hasattr(self.adapter, "verify_pinned_identity"):
+                try:
+                    pin_ok, pin_reason = self.adapter.verify_pinned_identity(int(pid))
+                    if not pin_ok:
+                        id_ok = False
+                        id_reason = pin_reason or "pinned_identity_mismatch"
+                except Exception as exc:
+                    id_ok = False
+                    id_reason = f"pinned_identity_check_error:{type(exc).__name__}"
+
+            if not id_ok:
+                tx_rejection_reason = id_reason or "transaction_boundary_identity_mismatch"
+                can_issue_receipts = False
+                _invalidate_pid_cache()
+                try:
+                    self.adapter.rollback_capture_transaction(tx, f"Identity revalidation failed: {tx_rejection_reason}")
+                except Exception:
+                    pass
+                return None, tb, to, tx_id, id_snap
+
+            verified_tx_identity = id_snap
+            try:
+                committed = self.adapter.commit_capture_transaction(tx)
+                if hasattr(self.adapter, "issue_live_receipt_for_session"):
+                    rcpt = self.adapter.issue_live_receipt_for_session(
+                        session_id=eff_tx_sid,
+                        pid=int(pid),
+                        snapshot_binding=committed.snapshot_binding,
+                        companion_build_id=id_snap.get("companion_build_id") or eff_bid,
+                        transaction=committed,
+                    )
+                    if rcpt is not None:
+                        issued_receipts.append(rcpt)
+                    return rcpt, tb, to, tx_id, id_snap
+            except Exception as exc:
+                tx_rejection_reason = f"transaction_commit_error:{type(exc).__name__}"
+                try:
+                    self.adapter.rollback_capture_transaction(tx, "Focus observation transaction commit failed")
+                except Exception:
+                    pass
+                return None, tb, to, tx_id, id_snap
+            return None, tb, to, tx_id, id_snap
 
         # 1. Selected buffer/slot collection
         buf_ev_id_by_expr: Dict[str, str] = {}
@@ -1451,6 +1518,8 @@ class RuntimeEvidenceProvider:
                 continue
             cache_k = (ident_key, epoch_id, f"buf:{expr}")
             buf_rcpt = None
+            buf_tx_id = None
+            buf_tx_ident = None
             cached_entry = self._focus_epoch_cache.get(cache_k)
             if cached_entry is not None:
                 val_item, b_recs_orig = cached_entry
@@ -1472,10 +1541,14 @@ class RuntimeEvidenceProvider:
                     continue
                 buf_tx = _begin_obs_tx(f"buf_{len(inspected_buffers)}")
                 val_item, b_recs = self.evaluate_dwarf_expression(int(pid), companion_elf or "", expr)
-                buf_rcpt, _tb, _to = _finish_obs_tx(buf_tx)
+                buf_rcpt, _tb, _to, buf_tx_id, buf_tx_ident = _finish_obs_tx(buf_tx)
                 reused_flag = False
-                rec_measured_b = int((val_item or {}).get("_measured_bytes_read") or 0)
-                rec_measured_ops = int((val_item or {}).get("_physical_read_operations") or 0)
+                if buf_tx is not None:
+                    rec_measured_b = _tb
+                    rec_measured_ops = _to
+                else:
+                    rec_measured_b = int((val_item or {}).get("_measured_bytes_read") or 0)
+                    rec_measured_ops = int((val_item or {}).get("_physical_read_operations") or 0)
                 rec_remote_cmds = int((val_item or {}).get("_remote_command_count") or 0)
                 rec_est_b = int((val_item or {}).get("_estimated_bytes_read") or 0)
                 measured_bytes_total += rec_measured_b
@@ -1485,13 +1558,15 @@ class RuntimeEvidenceProvider:
                     estimated_bytes_total += rec_est_b
                 st_u = str((val_item or {}).get("status") or "").upper()
                 if st_u == "OBSERVED" or ((val_item or {}).get("value") is not None and st_u not in ("ERROR", "NOT_FOUND", "BUDGET_EXHAUSTED")):
-                    self._put_focus_cache(cache_k, (val_item, [RuntimeEvidenceRecord.from_dict(r.to_dict()) for r in b_recs]))
+                    if tx_rejection_reason is None:
+                        self._put_focus_cache(cache_k, (val_item, [RuntimeEvidenceRecord.from_dict(r.to_dict()) for r in b_recs]))
 
             executed_checks.append(f"FOCUS_BUFFER:{expr}")
             stable_id = _stable_ev_id("buf", expr)
             for idx_r, r in enumerate(b_recs):
                 r.evidence_id = stable_id if idx_r == 0 else f"{stable_id}_{idx_r}"
-                if idx_r == 0 and buf_rcpt is not None and not reused_flag and rec_measured_b > 0 and rec_measured_ops > 0:
+                is_primary = (idx_r == 0)
+                if is_primary and buf_rcpt is not None and not reused_flag and rec_measured_b > 0 and rec_measured_ops > 0:
                     rec_receipt_by_id[r.evidence_id] = buf_rcpt
                 if not isinstance(r.raw_details, dict):
                     r.raw_details = {}
@@ -1500,9 +1575,16 @@ class RuntimeEvidenceProvider:
                     "selection_origin": sel_origin,
                     "capture_epoch": epoch_id,
                     "reused_from_cache": reused_flag,
-                    "measured_bytes_read": rec_measured_b,
-                    "estimated_bytes_read": rec_est_b,
-                    "physical_read_operations": rec_measured_ops,
+                    "transaction_id": None if reused_flag else buf_tx_id,
+                    "receipt_id": getattr(buf_rcpt, "receipt_id", None) if (is_primary and buf_rcpt is not None and not reused_flag) else None,
+                    "target_identity": dict(buf_tx_ident) if isinstance(buf_tx_ident, dict) else None,
+                    "is_primary_tx_record": is_primary,
+                    "derived_from_same_capture": (not is_primary),
+                    "derived_from": stable_id if not is_primary else None,
+                    "parent_evidence_ids": [stable_id] if not is_primary else [],
+                    "measured_bytes_read": rec_measured_b if is_primary else 0,
+                    "estimated_bytes_read": (0 if rec_measured_b > 0 else rec_est_b) if is_primary else 0,
+                    "physical_read_operations": rec_measured_ops if is_primary else 0,
                     "pool_expression": b.get("pool_expression"),
                     "slot_index": b.get("slot_index"),
                     "requested_type_name": b.get("type_name"),
@@ -1587,6 +1669,8 @@ class RuntimeEvidenceProvider:
                 cache_k = (ident_key, epoch_id, f"tid_cs:{tid}")
                 cached_cs = self._focus_epoch_cache.get(cache_k)
                 thr_rcpt = None
+                thr_tx_id = None
+                thr_tx_ident = None
                 cs_measured_b = 0
                 cs_measured_ops = 0
                 cs_est_b = 0
@@ -1635,9 +1719,13 @@ class RuntimeEvidenceProvider:
                             cs_kwargs["ssh_proxy_jump"] = getattr(self.adapter, "proxy_jump", None)
                         t_info = self.watch_manager.inspect_thread_callstacks_and_locks(**cs_kwargs)
                         b1, o1, r1 = self._adapter_read_snapshot()
-                        thr_rcpt, _tb, _to = _finish_obs_tx(thr_tx)
-                        cs_measured_b = max(0, b1 - b0)
-                        cs_measured_ops = max(0, o1 - o0)
+                        thr_rcpt, _tb, _to, thr_tx_id, thr_tx_ident = _finish_obs_tx(thr_tx)
+                        if thr_tx is not None:
+                            cs_measured_b = _tb
+                            cs_measured_ops = _to
+                        else:
+                            cs_measured_b = max(0, b1 - b0)
+                            cs_measured_ops = max(0, o1 - o0)
                         cs_rcmd = max(0, r1 - r0)
                         cs_est_b = 0 if cs_measured_b > 0 else max(512, len(str(t_info).encode("utf-8", errors="replace")))
                         measured_bytes_total += cs_measured_b
@@ -1697,8 +1785,11 @@ class RuntimeEvidenceProvider:
                         "syscall": sample_row.get("syscall") or (matched_row or {}).get("syscall"),
                         "sampling_mode": thread_sampling_mode,
                         "reused_from_cache": rec_t_reused,
+                        "transaction_id": None if rec_t_reused else thr_tx_id,
+                        "receipt_id": getattr(thr_rcpt, "receipt_id", None) if (thr_rcpt is not None and not rec_t_reused) else None,
+                        "target_identity": dict(thr_tx_ident) if isinstance(thr_tx_ident, dict) else None,
                         "measured_bytes_read": rec_t_measured_b,
-                        "estimated_bytes_read": cs_est_b + samp_m["estimated_bytes_read"],
+                        "estimated_bytes_read": (0 if rec_t_measured_b > 0 else (cs_est_b + samp_m["estimated_bytes_read"])),
                         "physical_read_operations": rec_t_measured_ops,
                         "capture_epoch": epoch_id,
                         "focus_digest": focus_digest,
@@ -1883,6 +1974,8 @@ class RuntimeEvidenceProvider:
             "_tx_measured_bytes_read": tx_measured_bytes_total,
             "_tx_physical_read_operations": tx_measured_ops_total,
             "_issued_receipt_ids": [getattr(rc, "receipt_id", None) for rc in issued_receipts if getattr(rc, "receipt_id", None)],
+            "_tx_rejection_reason": tx_rejection_reason,
+            "_verified_tx_identity": verified_tx_identity,
         }, all_records
 
     def collect_for_recipe(

@@ -517,13 +517,18 @@ class DurableTrustStore:
                 )
             if hasattr(os, "getuid") and st.st_uid != os.getuid():
                 raise SecurityViolationError(f"Trust store file owned by UID {st.st_uid}, expected {os.getuid()}")
-            # Ensure permissions are not broader than 0600
+            # Ensure permissions are not broader than 0600 and verify actual mode after chmod
             current_mode = stat.S_IMODE(st.st_mode)
             if (current_mode & 0o077) != 0:
                 try:
                     os.chmod(path, 0o600)
                 except OSError as e:
                     raise SecurityViolationError(f"Failed to secure trust store permissions to 0600: {e}") from e
+                post_mode = stat.S_IMODE(os.lstat(path).st_mode)
+                if (post_mode & 0o077) != 0:
+                    raise SecurityViolationError(
+                        f"Trust store file '{path}' permissions remain insecure after chmod 0600 (actual mode={oct(post_mode)})"
+                    )
 
     def _cleanup_stale_temp_files(self, max_age_seconds: Optional[float] = None) -> None:
         """Scan and remove abandoned .trust_tmp_* files in trust store directory under exclusive lock."""
@@ -1899,6 +1904,44 @@ class DurableTrustStore:
 
 
 _DEFAULT_TRUST_STORE: Optional[DurableTrustStore] = None
+
+
+
+
+def verify_trust_store_dir_permissions(dir_path: str, *, strict: bool = True) -> int:
+    """Ensure trust store directory exists with owner-only permissions (0700) and verify actual mode bits.
+
+    In strict (production) mode, raises SecurityViolationError if chmod fails or post-chmod mode
+    still grants group/other access. Never deletes existing data or modifies unrelated directories.
+    """
+    abs_dir = os.path.abspath(dir_path)
+    if os.path.islink(abs_dir):
+        raise SecurityViolationError(f"Trust store directory cannot be a symlink: '{abs_dir}'")
+    try:
+        os.makedirs(abs_dir, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        if strict:
+            raise SecurityViolationError(f"Failed to create trust store directory '{abs_dir}': {exc}") from exc
+        return 0
+    st = os.lstat(abs_dir)
+    if stat.S_ISLNK(st.st_mode):
+        raise SecurityViolationError(f"Trust store directory is a symlink: '{abs_dir}'")
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0:
+        try:
+            os.chmod(abs_dir, 0o700)
+        except OSError as exc:
+            if strict:
+                raise SecurityViolationError(
+                    f"Failed to enforce 0700 permissions on trust store directory '{abs_dir}': {exc}"
+                ) from exc
+            return mode
+        mode = stat.S_IMODE(os.lstat(abs_dir).st_mode)
+        if (mode & 0o077) != 0 and strict:
+            raise SecurityViolationError(
+                f"Trust store directory '{abs_dir}' permissions remain insecure after chmod 0700 (actual mode={oct(mode)})"
+            )
+    return mode
 
 
 def get_default_trust_store() -> Optional[DurableTrustStore]:

@@ -584,6 +584,20 @@ class TargetExecutionAdapter(ABC):
         self._ensure_tracking_state()
         return self._remote_command_count
 
+    def get_active_capture_transaction(self, pid: Optional[int] = None) -> Optional[CaptureTransaction]:
+        """Return the current thread/context-scoped active CaptureTransaction for this adapter (if any)."""
+        self._ensure_tracking_state()
+        ctx_tx = _current_capture_tx.get(None)
+        if ctx_tx is not None and not ctx_tx.committed and not ctx_tx.aborted and ctx_tx.adapter_id == self.adapter_id:
+            if pid is None or int(ctx_tx.pid) == int(pid):
+                return ctx_tx
+        cur_stack = _tx_stack.get(None) or []
+        for t in reversed(cur_stack):
+            if t.adapter_id == self.adapter_id and not t.committed and not t.aborted:
+                if pid is None or int(t.pid) == int(pid):
+                    return t
+        return None
+
     @property
     def capture_epoch(self) -> int:
         self._ensure_tracking_state()

@@ -1359,6 +1359,11 @@ class AdaptiveInvestigationSession:
         self.companion_elf = companion_elf
         from .corpus_retention import resolve_corpus_dir
         self.corpus_dir = resolve_corpus_dir(corpus_dir)
+        os.makedirs(self.corpus_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.corpus_dir, 0o700)
+        except Exception:
+            pass
         self._investigations_dir = os.path.join(self.corpus_dir, "investigations")
         os.makedirs(self._investigations_dir, exist_ok=True)
         self.adapter = adapter or LocalTargetAdapter()
@@ -2564,6 +2569,8 @@ class AdaptiveInvestigationSession:
             "focus_digest": raw_d.get("focus_digest") or (self.focus_selection or {}).get("selection_digest"),
             "capture_epoch": capture_epoch,
             "reused_from_cache": bool(raw_d.get("reused_from_cache", False)),
+            "transaction_id": raw_d.get("transaction_id"),
+            "receipt_id": getattr(focus_rcpt, "receipt_id", None) if focus_rcpt is not None else None,
             "measured_bytes_read": int(raw_d.get("measured_bytes_read") or 0),
             "estimated_bytes_read": int(raw_d.get("estimated_bytes_read") or 0),
             "physical_read_operations": int(raw_d.get("physical_read_operations") or 0),
@@ -2573,14 +2580,21 @@ class AdaptiveInvestigationSession:
             "boot_id": raw_d.get("boot_id"),
             "process_start_time": raw_d.get("process_start_time"),
             "build_id": raw_d.get("build_id") or getattr(self.target_assessment, "build_id", None),
-            "target_identity": {
-                "pid": rec.target_pid,
-                "process_identity": getattr(self.target_assessment, "process_identity", None) or (
-                    (self.focus_selection or {}).get("target") or {}
-                ).get("process_identity"),
-                "executable_identity": getattr(self.target_assessment, "executable_identity", None) or self.companion_elf,
-                "build_id": raw_d.get("build_id") or getattr(self.target_assessment, "build_id", None),
-            },
+            "target_identity": (
+                dict(raw_d["target_identity"])
+                if isinstance(raw_d.get("target_identity"), dict) and raw_d["target_identity"]
+                else {
+                    "pid": rec.target_pid,
+                    "host_identity": raw_d.get("host_identity"),
+                    "boot_id": raw_d.get("boot_id"),
+                    "process_start_time": raw_d.get("process_start_time"),
+                    "process_identity": getattr(self.target_assessment, "process_identity", None) or (
+                        (self.focus_selection or {}).get("target") or {}
+                    ).get("process_identity"),
+                    "executable_identity": getattr(self.target_assessment, "executable_identity", None) or self.companion_elf,
+                    "build_id": raw_d.get("build_id"),
+                }
+            ),
             "details": raw_d,
         }
         if nature:
@@ -2626,6 +2640,23 @@ class AdaptiveInvestigationSession:
         fa = self.focus_application
         if not isinstance(fa, dict):
             return
+        if self.pid and int(self.pid) > 1 and self.adapter is not None:
+            try:
+                from .preflight_focus import verify_focus_target_identity
+                _res_id_ok, _res_id_reason, _ = verify_focus_target_identity(
+                    self.adapter,
+                    int(self.pid),
+                    self.focus_selection,
+                    self.companion_elf,
+                    force_live=True,
+                )
+                if not _res_id_ok:
+                    fa["stale_identity_invalidated"] = True
+                    fa["stale_identity_reason"] = _res_id_reason
+                    if hasattr(self.evidence_provider, "_focus_epoch_cache"):
+                        self.evidence_provider._focus_epoch_cache.clear()
+            except Exception:
+                pass
         # Check whether collected focus records exist in memory/disk that were not yet admitted to ledger
         existing_focus_recs = [
             r for r in (self.collected_evidence_records or [])
@@ -2702,39 +2733,27 @@ class AdaptiveInvestigationSession:
         tx_measured_bytes = 0
         tx_measured_ops = 0
         try:
-            # Phase 1.2-A: Verify target identity binding BEFORE issuing any LiveCaptureReceipt.
-            _fs_target = (self.focus_selection.get("target") or {}) if isinstance(self.focus_selection, dict) else {}
-            _fs_dbg = (self.focus_selection.get("debug_image") or {}) if isinstance(self.focus_selection, dict) else {}
-            _sel_pid = _fs_target.get("pid")
-            _sel_bid = _fs_dbg.get("build_id") or _fs_target.get("build_id")
-            _cur_bid = getattr(self.target_assessment, "build_id", None)
-            _sel_pident = _fs_target.get("process_identity")
-            _cur_pident = getattr(self.target_assessment, "process_identity", None)
-
-            _identity_mismatch: Optional[str] = None
-            if _sel_pid is not None and int(_sel_pid) != int(self.pid):
-                _identity_mismatch = f"target_pid_mismatch:selection={_sel_pid}:session={self.pid}"
-            elif _sel_bid and _cur_bid and str(_sel_bid).strip().lower() != str(_cur_bid).strip().lower():
-                _identity_mismatch = f"build_id_mismatch:selection={_sel_bid}:session={_cur_bid}"
-            elif _sel_pident and _cur_pident:
-                if isinstance(_sel_pident, dict) and isinstance(_cur_pident, dict):
-                    for _k in ("pid", "boot_id", "process_start_time", "host_identity"):
-                        if _sel_pident.get(_k) and _cur_pident.get(_k) and str(_sel_pident[_k]) != str(_cur_pident[_k]):
-                            _identity_mismatch = f"process_identity_mismatch:{_k}"
-                            break
-                elif isinstance(_sel_pident, dict) and isinstance(_cur_pident, str):
-                    _st = _sel_pident.get("process_start_time")
-                    _bid_pi = _sel_pident.get("boot_id")
-                    if _st and str(_st) not in _cur_pident:
-                        _identity_mismatch = "process_identity_mismatch:process_start_time"
-                    elif _bid_pi and str(_bid_pi) not in _cur_pident:
-                        _identity_mismatch = "process_identity_mismatch:boot_id"
-                elif isinstance(_sel_pident, str) and isinstance(_cur_pident, str) and _sel_pident != _cur_pident:
-                    _identity_mismatch = "process_identity_mismatch"
-
-            _allow_rcpts = (_identity_mismatch is None)
-            if _identity_mismatch is not None:
-                receipt_rejection_reason = _identity_mismatch
+            # Phase 1.2-B: Strictly fail-closed target identity verification across all 6 mandatory fields:
+            # PID, host_identity, boot_id, process_start_time, live executable Build ID, companion ELF Build ID.
+            from .preflight_focus import verify_focus_target_identity
+            _comp_bid_hint = (
+                (getattr(self.target_assessment, "build_id_check", None) or {}).get("debug_build_id")
+                if self.target_assessment is not None
+                else None
+            )
+            _id_ok, _identity_mismatch, _verified_identity = verify_focus_target_identity(
+                self.adapter,
+                int(self.pid),
+                self.focus_selection,
+                self.companion_elf,
+                companion_build_id=_comp_bid_hint,
+                force_live=True,
+            )
+            _allow_rcpts = bool(_id_ok)
+            if not _id_ok:
+                receipt_rejection_reason = _identity_mismatch or "target_identity_verification_failed"
+                if hasattr(self.evidence_provider, "_focus_epoch_cache"):
+                    self.evidence_provider._focus_epoch_cache.clear()
 
             f_obs, f_recs = self.evidence_provider.collect_focus_observations(
                 pid=int(self.pid),
@@ -2743,7 +2762,7 @@ class AdaptiveInvestigationSession:
                 epoch_id=cur_epoch,
                 session_id=self.investigation_id,
                 ledger_session_id=self.ledger.session_id if self.ledger else self.investigation_id,
-                companion_build_id=_cur_bid or _sel_bid,
+                companion_build_id=_verified_identity.get("companion_build_id"),
                 allow_receipts=_allow_rcpts,
             )
 
@@ -2751,6 +2770,10 @@ class AdaptiveInvestigationSession:
             tx_measured_bytes = int(f_obs.pop("_tx_measured_bytes_read", 0) or 0)
             tx_measured_ops = int(f_obs.pop("_tx_physical_read_operations", 0) or 0)
             _issued_ids = list(f_obs.pop("_issued_receipt_ids", None) or [])
+            _tx_rej = f_obs.pop("_tx_rejection_reason", None)
+            _tx_vident = f_obs.pop("_verified_tx_identity", None)
+            if _tx_rej and receipt_rejection_reason is None:
+                receipt_rejection_reason = str(_tx_rej)
             if rec_receipt_map:
                 focus_rcpt = next(iter(rec_receipt_map.values()))
             elif receipt_rejection_reason is None:
@@ -2773,23 +2796,37 @@ class AdaptiveInvestigationSession:
             unverified_ids: List[str] = []
 
             for rec in f_recs:
-                # Per-record provenance: cached or unmeasured records NEVER inherit a fresh record's receipt
+                # Per-record provenance: cached or unmeasured records NEVER inherit a fresh record's receipt.
+                # Secondary records from a multi-record transaction derive explicitly from their primary record.
                 rec_raw = rec.raw_details if isinstance(rec.raw_details, dict) else {}
                 rec_reused = bool(rec_raw.get("reused_from_cache", False))
                 rec_measured_bytes = int(rec_raw.get("measured_bytes_read") or 0)
                 rec_measured_ops = int(rec_raw.get("physical_read_operations") or 0)
-                own_rcpt = rec_receipt_map.get(rec.evidence_id)
-                rec_rcpt = (
-                    own_rcpt
-                    if (own_rcpt is not None and not rec_reused and rec_measured_bytes > 0 and rec_measured_ops > 0)
-                    else None
-                )
-                st_str, eff_prov = self._admit_focus_record_to_ledger(
-                    rec,
-                    focus_rcpt=rec_rcpt,
-                    capture_epoch=cur_epoch,
-                    nature=NATURE_OBSERVATION,
-                )
+                is_derived_secondary = bool(rec_raw.get("derived_from_same_capture")) and bool(rec_raw.get("parent_evidence_ids"))
+                if is_derived_secondary:
+                    p_ids = list(rec_raw.get("parent_evidence_ids") or [])
+                    p_primary = p_ids[0] if p_ids else None
+                    p_rcpt = rec_receipt_map.get(p_primary) if (p_primary and p_primary in authoritative_ids and not rec_reused) else None
+                    st_str, eff_prov = self._admit_focus_record_to_ledger(
+                        rec,
+                        focus_rcpt=p_rcpt,
+                        capture_epoch=cur_epoch,
+                        nature=NATURE_INFERENCE,
+                        parent_evidence_ids=p_ids,
+                    )
+                else:
+                    own_rcpt = rec_receipt_map.get(rec.evidence_id)
+                    rec_rcpt = (
+                        own_rcpt
+                        if (own_rcpt is not None and not rec_reused and rec_measured_bytes > 0 and rec_measured_ops > 0)
+                        else None
+                    )
+                    st_str, eff_prov = self._admit_focus_record_to_ledger(
+                        rec,
+                        focus_rcpt=rec_rcpt,
+                        capture_epoch=cur_epoch,
+                        nature=NATURE_OBSERVATION,
+                    )
                 if st_str in ("ACCEPTED", "RECORDED", "ADMITTED"):
                     admitted_ids.append(rec.evidence_id)
                 elif st_str.startswith("DUPLICATE"):
@@ -5438,6 +5475,11 @@ class ExpertDiagnosticEngine:
     def __init__(self, corpus_dir: Optional[str] = None):
         from .corpus_retention import resolve_corpus_dir
         self.corpus_dir = resolve_corpus_dir(corpus_dir)
+        os.makedirs(self.corpus_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.corpus_dir, 0o700)
+        except Exception:
+            pass
         self._investigations_dir = os.path.join(self.corpus_dir, "investigations")
         os.makedirs(self._investigations_dir, exist_ok=True)
         self.sessions: Dict[str, AdaptiveInvestigationSession] = {}

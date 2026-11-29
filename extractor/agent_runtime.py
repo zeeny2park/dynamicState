@@ -92,24 +92,29 @@ class AgentRuntime:
         # Phase 21 Persistent Watch Session Manager
         self.watch_session_manager: WatchSessionManager = WatchSessionManager(corpus_dir=self.corpus_dir)
 
-        # P0-3: Mandatory Durable TrustStore initialization for production runtime entry points
+        # P0-3 & Phase 1.2-B: Mandatory Durable TrustStore initialization with fail-closed permission enforcement
         from .capture_backend import DurableTrustStore, get_default_trust_store, set_default_trust_store
+        from .trust_store import verify_trust_store_dir_permissions
         self.allow_non_durable_trust: bool = bool(allow_non_durable_trust)
+        strict_perms = not self.allow_non_durable_trust
         if trust_store is not None:
             self.trust_store = trust_store
         elif trust_store_path:
+            verify_trust_store_dir_permissions(os.path.dirname(os.path.abspath(trust_store_path)), strict=strict_perms)
             self.trust_store = DurableTrustStore(trust_store_path)
         else:
             env_ts_path = os.environ.get("DYNAMICSTATE_TRUST_STORE_PATH")
             if env_ts_path:
+                verify_trust_store_dir_permissions(os.path.dirname(os.path.abspath(env_ts_path)), strict=strict_perms)
                 self.trust_store = DurableTrustStore(env_ts_path)
             else:
-                os.makedirs(self.corpus_dir, mode=0o700, exist_ok=True)
-                try:
-                    os.chmod(self.corpus_dir, 0o700)
-                except Exception:
-                    pass
+                verify_trust_store_dir_permissions(self.corpus_dir, strict=strict_perms)
                 self.trust_store = DurableTrustStore(os.path.join(self.corpus_dir, "trust_store.json"))
+        if strict_perms and getattr(self.trust_store, "store_path", None):
+            ts_path = os.path.abspath(str(self.trust_store.store_path))
+            verify_trust_store_dir_permissions(os.path.dirname(ts_path), strict=True)
+            if hasattr(self.trust_store, "_verify_path_security"):
+                self.trust_store._verify_path_security(ts_path, operation="access")
         if not self.allow_non_durable_trust and not getattr(self.trust_store, "is_durable", bool(getattr(self.trust_store, "store_path", None))):
             raise RuntimeError(
                 "AgentRuntime requires a file-backed durable TrustStore in production mode "

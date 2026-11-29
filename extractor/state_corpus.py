@@ -71,11 +71,8 @@ class StateCorpus:
         self.load()
 
     def _ensure_dirs(self) -> None:
-        os.makedirs(self.corpus_dir, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(self.corpus_dir, 0o700)
-        except Exception:
-            pass
+        if not os.path.exists(self.corpus_dir):
+            os.makedirs(self.corpus_dir, mode=0o700, exist_ok=True)
         os.makedirs(self.states_dir, exist_ok=True)
         os.makedirs(self.transitions_dir, exist_ok=True)
         os.makedirs(self.explorations_dir, exist_ok=True)
