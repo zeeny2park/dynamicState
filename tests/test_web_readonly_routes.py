@@ -59,10 +59,18 @@ POST_PREFIXES = ("/api/diagnose",)
 # "the route answered". The probe only proves dispatch reaches the route; behaviour is tested elsewhere.
 PROBES = {
     ("GET", "/api/health"): ("/api/health", None, {200}),
+    ("GET", "/api/playbooks"): ("/api/playbooks", None, {200}),
+    ("GET", "/api/tracking/loop"): ("/api/tracking/loop", None, {200}),
     ("GET", "/api/target/remotes"): ("/api/target/remotes", None, (200,)),
     ("GET", "/api/target/processes"): ("/api/target/processes?process_name=no_such_process_e5", None, {200}),
     ("POST", "/api/diagnose"): ("/api/diagnose", {"pid": 1}, {200}),          # pid 1 is refused by validation: no run
     ("POST", "/api/diagnose/start"): ("/api/diagnose/start", {"pid": 4242, "language": "en"}, {200}),
+    ("POST", "/api/diagnose/preflight/static"): ("/api/diagnose/preflight/static", {"companion_elf": ""}, {200}),
+    ("GET", "/api/diagnose/preflight/static/{job_id}"): ("/api/diagnose/preflight/static/nonexistent_pf_job", None, {200, 404}),
+    ("POST", "/api/diagnose/preflight/xray"): ("/api/diagnose/preflight/xray", {"pid": 1}, {200}),
+    ("POST", "/api/diagnose/preflight/pool"): ("/api/diagnose/preflight/pool", {"pid": 1, "base_expression": "gpMem"}, {200}),
+    ("POST", "/api/diagnose/preflight/owners"): ("/api/diagnose/preflight/owners", {"pid": 1, "target_expression": "gpMem[0]"}, {200}),
+    ("POST", "/api/diagnose/preflight/threads"): ("/api/diagnose/preflight/threads", {"pid": 1}, {200}),
     ("GET", "/api/diagnose/jobs"): ("/api/diagnose/jobs", None, {200}),
     ("GET", "/api/diagnose/{job_id}/events"): ("/api/diagnose/{job_id}/events", None, {200}),
     ("GET", "/api/diagnose/{job_id}/status"): ("/api/diagnose/{job_id}/status", None, {200}),

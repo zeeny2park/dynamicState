@@ -2192,7 +2192,8 @@ def diagnose_with_summary(pid: int, debug_image: Optional[str] = None, symptom: 
                           enable_tracing: Optional[bool] = None,
                           resume_investigation_id: Optional[str] = None,
                           continue_collected_only: bool = False, force_fresh: bool = False,
-                          compare_baseline: Optional[str] = None) -> Tuple[Dict[str, Any], str]:
+                          compare_baseline: Optional[str] = None,
+                          focus_selection: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], str]:
     """Run ``diagnose`` once and return ``(result_dict_without_inline_report, human_summary_markdown)``.
 
     The inline full report is requested only to give the summary its names and numbers; it is dropped from the
@@ -2220,10 +2221,27 @@ def diagnose_with_summary(pid: int, debug_image: Optional[str] = None, symptom: 
         kw["force_fresh"] = True
     if compare_baseline:
         kw["compare_baseline"] = compare_baseline
+    if focus_selection is not None:
+        kw["focus_selection"] = focus_selection
     res = diagnose(pid, debug_image=debug_image, symptom=symptom, time_limit_s=time_limit_s,
                    include_report=True, **kw)
     d = res.to_dict()
     summary = render_human_report(d, d.get("report"), lang=lang)
+    _fs = (d.get("target") or {}).get("focus_selection")
+    if isinstance(_fs, dict):
+        _f_status = str(_fs.get("status") or "applied")
+        _f_bufs = [str(b.get("expression") or "") for b in (_fs.get("selected_buffers") or []) if b.get("expression")]
+        _f_tids = [str(t.get("tid")) for t in (_fs.get("selected_threads") or []) if t.get("tid") is not None]
+        _f_dig = str(_fs.get("focus_digest") or "")[:12]
+        _f_parts = []
+        if _f_bufs:
+            _f_parts.append(f"buffers={', '.join(_f_bufs[:6])}")
+        if _f_tids:
+            _f_parts.append(f"tids={', '.join(_f_tids[:6])}")
+        if _f_dig:
+            _f_parts.append(f"digest={_f_dig}")
+        _hdr = "선택된 집중 대상" if lang == "ko" else "Selected Focus"
+        summary = f"{summary.rstrip()}\n\n### {_hdr}\n- status: `{_f_status}`" + (f" ({'; '.join(_f_parts)})" if _f_parts else "") + "\n"
     try:
         from .state_intelligence import build_agent_summary, classify_coverage
         _cov = classify_coverage(d, d.get("report"))

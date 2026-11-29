@@ -3466,6 +3466,13 @@ class WebApiAdapter:
             resume_investigation_id = resume_investigation_id.strip()
         continue_collected_only = bool(params.get("continue_collected_only"))
         force_fresh = bool(params.get("force_fresh"))
+        focus_selection = None
+        if params.get("focus_selection") is not None:
+            from extractor.preflight_focus import FocusSelectionError, normalize_and_validate_focus_selection
+            try:
+                focus_selection = normalize_and_validate_focus_selection(params.get("focus_selection"))
+            except FocusSelectionError as fexc:
+                return {"success": False, "error": {"code": fexc.code, "message": fexc.message}}
         return {"success": True, "args": {
             "pid": pid, "debug_image": debug_image, "symptom": symptom, "time_limit_s": time_limit_s,
             "language": language, "remote_target": remote_target, "symptom_fields": symptom_fields,
@@ -3474,6 +3481,7 @@ class WebApiAdapter:
             "continue_collected_only": continue_collected_only,
             "force_fresh": force_fresh,
             "compare_baseline": str(params.get("compare_baseline")).strip() if params.get("compare_baseline") else None,
+            "focus_selection": focus_selection,
             **check_budget}}
 
     def diagnose_api(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -3501,6 +3509,7 @@ class WebApiAdapter:
                 continue_collected_only=bool(a.get("continue_collected_only")),
                 force_fresh=bool(a.get("force_fresh")),
                 compare_baseline=a.get("compare_baseline"),
+                focus_selection=a.get("focus_selection"),
             )
             return {"success": True, "result": _to_json_serializable({**result, "human_summary": summary})}
         except Exception as e:
@@ -3522,6 +3531,170 @@ class WebApiAdapter:
                 mgr = self._diagnose_jobs = DiagnoseJobManager(lambda: self.runtime.expert_diagnostic_engine, _to_json_serializable,
                                                                corpus_dir=getattr(self.runtime, "corpus_dir", None))
             return mgr
+
+    @property
+    def preflight_jobs(self):
+        with _JOBS_INIT_LOCK:
+            mgr = getattr(self, "_preflight_jobs", None)
+            if mgr is None:
+                from extractor.preflight_focus import StaticPreflightJobManager
+                mgr = self._preflight_jobs = StaticPreflightJobManager()
+            return mgr
+
+    def _build_preflight_adapter(self, params: Dict[str, Any]):
+        remote_host = (params.get("remote_host") or "").strip() or None
+        if remote_host:
+            from extractor.target_adapter import RemoteSshTargetAdapter
+            return RemoteSshTargetAdapter(
+                host=remote_host,
+                user=(params.get("ssh_user") or "").strip() or None,
+                port=_safe_int(params.get("ssh_port"), 22, 1, 65535),
+                ssh_key=(params.get("ssh_key") or "").strip() or None,
+                proxy_jump=(params.get("ssh_proxy_jump") or "").strip() or None,
+                collector_path=(params.get("collector_path") or "").strip() or None,
+            )
+        from extractor.target_adapter import LocalTargetAdapter
+        return LocalTargetAdapter()
+
+    def preflight_static_api(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /api/diagnose/preflight/static: host-side static analysis of a non-stripped companion ELF."""
+        companion_elf = (params.get("companion_elf") or params.get("debug_image") or "").strip()
+        if not companion_elf:
+            return {"success": False, "error": {"code": "INVALID_PARAM", "message": "companion_elf (or debug_image) is required"}}
+        run_async = bool(params.get("async", False))
+        return _to_json_serializable(self.preflight_jobs.submit(companion_elf, run_async=run_async))
+
+    def preflight_static_job_api(self, job_id: str) -> Dict[str, Any]:
+        """GET /api/diagnose/preflight/static/{job_id}: poll async static preflight job."""
+        return _to_json_serializable(self.preflight_jobs.get(job_id))
+
+    def preflight_xray_api(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /api/diagnose/preflight/xray: verify companion ELF identity/Build ID then return runtime X-Ray blueprint."""
+        from extractor.preflight_focus import validate_companion_elf_binding
+        try:
+            pid, companion_elf, remote_host, ssh_user, ssh_port, ssh_key, ssh_proxy_jump = self._resolve_watch_target(params)
+        except Exception as exc:
+            return {"success": False, "error": {"code": "INVALID_TARGET", "message": str(exc)}}
+        adapter = self._build_preflight_adapter(params)
+        binding = validate_companion_elf_binding(adapter, pid, companion_elf)
+        if not binding.get("valid"):
+            return {
+                "success": False,
+                "error": {"code": binding.get("error_code", "BINDING_FAILED"), "message": binding.get("error", "ELF binding failed")},
+                "binding": _to_json_serializable(binding),
+            }
+        bp = self.get_xray_blueprint_api({
+            "pid": pid,
+            "companion_elf": companion_elf,
+            "remote_host": remote_host,
+            "ssh_user": ssh_user,
+            "ssh_port": ssh_port,
+            "ssh_key": ssh_key,
+            "ssh_proxy_jump": ssh_proxy_jump,
+        })
+        if not bp.get("success"):
+            # Isolate partial X-Ray failure while still returning verified binding
+            return {
+                "success": True,
+                "partial": True,
+                "binding": _to_json_serializable(binding),
+                "xray": None,
+                "warnings": [str((bp.get("error") or {}).get("message") or "X-Ray blueprint unavailable")],
+            }
+        return {
+            "success": True,
+            "partial": False,
+            "binding": _to_json_serializable(binding),
+            "xray": _to_json_serializable(bp.get("data")),
+            "warnings": [],
+        }
+
+    def preflight_pool_api(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /api/diagnose/preflight/pool: validate target binding and scan memory pool/buffer array."""
+        from extractor.preflight_focus import validate_companion_elf_binding
+        try:
+            pid, companion_elf, remote_host, ssh_user, ssh_port, ssh_key, ssh_proxy_jump = self._resolve_watch_target(params)
+        except Exception as exc:
+            return {"success": False, "error": {"code": "INVALID_TARGET", "message": str(exc)}}
+        adapter = self._build_preflight_adapter(params)
+        binding = validate_companion_elf_binding(adapter, pid, companion_elf)
+        if not binding.get("valid"):
+            return {
+                "success": False,
+                "error": {"code": binding.get("error_code", "BINDING_FAILED"), "message": binding.get("error", "ELF binding failed")},
+                "binding": _to_json_serializable(binding),
+            }
+        res = self.scan_memory_pool_api({
+            **params,
+            "pid": pid,
+            "companion_elf": companion_elf,
+            "remote_host": remote_host,
+            "ssh_user": ssh_user,
+            "ssh_port": ssh_port,
+            "ssh_key": ssh_key,
+            "ssh_proxy_jump": ssh_proxy_jump,
+        })
+        if res.get("success"):
+            res["binding"] = _to_json_serializable(binding)
+        return _to_json_serializable(res)
+
+    def preflight_owners_api(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /api/diagnose/preflight/owners: validate target binding and find owner threads/global refs for a buffer."""
+        from extractor.preflight_focus import validate_companion_elf_binding
+        try:
+            pid, companion_elf, remote_host, ssh_user, ssh_port, ssh_key, ssh_proxy_jump = self._resolve_watch_target(params)
+        except Exception as exc:
+            return {"success": False, "error": {"code": "INVALID_TARGET", "message": str(exc)}}
+        adapter = self._build_preflight_adapter(params)
+        binding = validate_companion_elf_binding(adapter, pid, companion_elf)
+        if not binding.get("valid"):
+            return {
+                "success": False,
+                "error": {"code": binding.get("error_code", "BINDING_FAILED"), "message": binding.get("error", "ELF binding failed")},
+                "binding": _to_json_serializable(binding),
+            }
+        res = self.find_symbol_owners_api({
+            **params,
+            "pid": pid,
+            "companion_elf": companion_elf,
+            "remote_host": remote_host,
+            "ssh_user": ssh_user,
+            "ssh_port": ssh_port,
+            "ssh_key": ssh_key,
+            "ssh_proxy_jump": ssh_proxy_jump,
+        })
+        if res.get("success"):
+            res["binding"] = _to_json_serializable(binding)
+        return _to_json_serializable(res)
+
+    def preflight_threads_api(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /api/diagnose/preflight/threads: validate target binding and inspect live runtime threads."""
+        from extractor.preflight_focus import validate_companion_elf_binding
+        try:
+            pid, companion_elf, remote_host, ssh_user, ssh_port, ssh_key, ssh_proxy_jump = self._resolve_watch_target(params)
+        except Exception as exc:
+            return {"success": False, "error": {"code": "INVALID_TARGET", "message": str(exc)}}
+        adapter = self._build_preflight_adapter(params)
+        binding = validate_companion_elf_binding(adapter, pid, companion_elf)
+        if not binding.get("valid"):
+            return {
+                "success": False,
+                "error": {"code": binding.get("error_code", "BINDING_FAILED"), "message": binding.get("error", "ELF binding failed")},
+                "binding": _to_json_serializable(binding),
+            }
+        res = self.inspect_thread_callstacks_api({
+            **params,
+            "pid": pid,
+            "companion_elf": companion_elf,
+            "remote_host": remote_host,
+            "ssh_user": ssh_user,
+            "ssh_port": ssh_port,
+            "ssh_key": ssh_key,
+            "ssh_proxy_jump": ssh_proxy_jump,
+        })
+        if res.get("success"):
+            res["binding"] = _to_json_serializable(binding)
+        return _to_json_serializable(res)
 
     def start_investigation(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Multi-step investigation start (runtime investigation manager). Kept for its step-by-step
@@ -4006,6 +4179,12 @@ API_ROUTES: Tuple[Tuple[str, str], ...] = (
     ("GET", "/api/target/processes"),          # the UI resolves a process name to a pid
     ("POST", "/api/diagnose"),                 # synchronous one-call diagnosis (IMP-006)
     ("POST", "/api/diagnose/start"),           # the same diagnosis in a worker thread; returns a job id
+    ("POST", "/api/diagnose/preflight/static"),           # host-side static companion ELF preflight
+    ("GET", "/api/diagnose/preflight/static/{job_id}"),   # poll async static preflight job
+    ("POST", "/api/diagnose/preflight/xray"),             # verify binding + runtime X-Ray blueprint
+    ("POST", "/api/diagnose/preflight/pool"),             # scan discovered memory pool / buffer array
+    ("POST", "/api/diagnose/preflight/owners"),           # find owner threads / global refs for buffer
+    ("POST", "/api/diagnose/preflight/threads"),          # inspect live runtime threads & call stacks
     ("GET", "/api/diagnose/jobs"),
     ("GET", "/api/diagnose/{job_id}/events"),
     ("GET", "/api/diagnose/{job_id}/status"),
@@ -4202,6 +4381,14 @@ class DynamicStateRequestHandler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/api"):
             if not self._verify_api_request("GET", query):
                 return
+            if path.startswith("/api/diagnose/preflight/static/"):
+                pf_job_id = path.split("/api/diagnose/preflight/static/", 1)[1].strip("/")
+                if not pf_job_id or "/" in pf_job_id:
+                    self._not_found(path)
+                    return
+                res = self.server.adapter.preflight_static_job_api(pf_job_id)
+                self._send_json(res, status=200 if res.get("success") or (res.get("error") or {}).get("code") != "PREFLIGHT_JOB_NOT_FOUND" else 404)
+                return
             if path == "/api/diagnose/jobs" or path.startswith("/api/diagnose/"):
                 self._handle_diagnose_job_get(path, query)
                 return
@@ -4375,6 +4562,21 @@ class DynamicStateRequestHandler(http.server.BaseHTTPRequestHandler):
             # POST /api/diagnose (one-call diagnosis, IMP-006)
             if path == "/api/diagnose":
                 self._send_json(adapter.diagnose_api(body))
+                return
+            if path == "/api/diagnose/preflight/static":
+                self._send_json(adapter.preflight_static_api(body))
+                return
+            if path == "/api/diagnose/preflight/xray":
+                self._send_json(adapter.preflight_xray_api(body))
+                return
+            if path == "/api/diagnose/preflight/pool":
+                self._send_json(adapter.preflight_pool_api(body))
+                return
+            if path == "/api/diagnose/preflight/owners":
+                self._send_json(adapter.preflight_owners_api(body))
+                return
+            if path == "/api/diagnose/preflight/threads":
+                self._send_json(adapter.preflight_threads_api(body))
                 return
             self._not_found(path)
         except Exception as exc:

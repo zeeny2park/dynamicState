@@ -908,6 +908,216 @@
     return '<div class="row">' + controls + "</div>";
   }
 
+
+  function buildFocusSelection(ui) {
+    var pf = (ui && ui.preflight) || {};
+    var selBufs = pf.selectedBuffers || [];
+    var selTids = pf.selectedThreads || [];
+    if (!selBufs.length && !selTids.length) return null;
+    var binding = pf.binding || {};
+    var pi = binding.process_identity || {};
+    var elf = binding.elf_identity || (pf.staticManifest && pf.staticManifest.elf_identity) || {};
+    var mode = (selBufs.length && selTids.length) ? "combined" : (selBufs.length ? "buffers" : "threads");
+    var f = (ui && ui.form) || {};
+    var basis = [];
+    selBufs.forEach(function (b) { if (b.evidence_basis && basis.indexOf(b.evidence_basis) < 0) basis.push(b.evidence_basis); });
+    selTids.forEach(function (t) { if (t.evidence_basis && basis.indexOf(t.evidence_basis) < 0) basis.push(t.evidence_basis); });
+    return {
+      schema_version: "1.0",
+      mode: mode,
+      target: {
+        host: f.mode === "ssh" ? (f.remote_host || "remote") : "localhost",
+        transport: f.mode || "local",
+        pid: pi.pid || (/^\d+$/.test(String(f.target || "")) ? Number(f.target) : null),
+        process_identity: pi
+      },
+      debug_image: {
+        companion_elf: elf.companion_elf || f.debug_image || "",
+        build_id: elf.build_id || "",
+        arch: elf.arch || "",
+        module_build_ids: binding.module_build_ids || {}
+      },
+      buffers: selBufs.map(function (b) {
+        var o = {
+          expression: b.expression,
+          symbol_path: b.symbol_path || b.expression,
+          type_name: b.type_name || "",
+          origin: b.origin || "RUNTIME_POOL_SCAN",
+          evidence_basis: b.evidence_basis || "RUNTIME_XRAY"
+        };
+        if (b.pool_expression) o.pool_expression = b.pool_expression;
+        if (b.slot_index != null) o.slot_index = b.slot_index;
+        if (b.runtime_address_ref) o.runtime_address_ref = b.runtime_address_ref;
+        return o;
+      }),
+      threads: selTids.map(function (t) {
+        return {
+          tid: Number(t.tid),
+          thread_name: t.thread_name || "",
+          state: t.state || "",
+          origin: t.origin || "RUNTIME_THREAD_LIST",
+          evidence_basis: t.evidence_basis || "RUNTIME_THREAD_INSPECT"
+        };
+      }),
+      selection_origin: "web_ui_preflight",
+      evidence_basis: basis
+    };
+  }
+
+  function renderPreflight(ui) {
+    var lang = ui.lang, ko = lang === "ko";
+    var pf = ui.preflight || {};
+    var manifest = pf.staticManifest || null;
+    var binding = pf.binding || null;
+    var xray = pf.xray || null;
+    var poolScan = pf.poolScan || null;
+    var owners = pf.owners || null;
+    var threads = pf.threads || [];
+    var selBufs = pf.selectedBuffers || [];
+    var selTids = pf.selectedThreads || [];
+    var stage = 1;
+    if (manifest) stage = 2;
+    if (binding && binding.valid) stage = 3;
+    if (selBufs.length || selTids.length) stage = 4;
+
+    var stages = ko
+      ? ["1. 대상·ELF", "2. 정적 분석", "3. 런타임 탐색", "4. 버퍼·TID 선택", "5. 진단·보고서"]
+      : ["1. Target & ELF", "2. Static ELF", "3. Runtime Discovery", "4. Focus Selection", "5. Diagnose & Report"];
+    var stepHtml = '<div class="pf-steps" role="list">' + stages.map(function (lbl, idx) {
+      var cls = (idx + 1) < stage ? "done" : ((idx + 1) === stage ? "cur" : "");
+      return '<span class="pf-step ' + cls + '" role="listitem">' + esc(lbl) + '</span>';
+    }).join("") + '</div>';
+
+    var actionsHtml = '<div class="pf-bar">' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-act="pf-static"' + (pf.busyStatic ? " disabled" : "") + '>' +
+      esc(pf.busyStatic ? (ko ? "ELF 분석 중..." : "Analyzing ELF...") : (ko ? "1) 정적 ELF 사전 분석" : "1) Analyze Static ELF")) + '</button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-act="pf-bind"' + (pf.busyBind ? " disabled" : "") + '>' +
+      esc(pf.busyBind ? (ko ? "프로세스 연결 중..." : "Binding process...") : (ko ? "2) 실행 프로세스 연결 · 런타임 후보 조회" : "2) Bind Process & Discover Runtime")) + '</button>' +
+      ((selBufs.length || selTids.length)
+        ? '<button type="button" class="btn btn-sm" data-act="pf-run-focused">' +
+          esc(ko ? ("선택 대상으로 진단 시작 (" + selBufs.length + " 버퍼, " + selTids.length + " TID)") : ("Diagnose Selected Focus (" + selBufs.length + " buf, " + selTids.length + " tid)")) + '</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-act="pf-clear-focus">' + esc(ko ? "선택 초기화" : "Clear Focus") + '</button>'
+        : '') +
+      '</div>';
+
+    var body = "";
+    if (pf.error) {
+      body += '<div class="alert alert-tone tone-fail" role="alert">' + esc(pf.error) + '</div>';
+    }
+    if (pf.warnings && pf.warnings.length) {
+      body += '<div class="alert alert-tone tone-warn">' + pf.warnings.map(esc).join(" · ") + '</div>';
+    }
+
+    // Stage 2: Static manifest summary
+    if (manifest && manifest.elf_identity) {
+      var ei = manifest.elf_identity, dw = manifest.dwarf || {};
+      var cands = (manifest.buffer_pool_candidates || []).slice(0, 12);
+      var tcands = (manifest.thread_entry_candidates || []).slice(0, 8);
+      body += '<div class="pf-sec" id="pf-static-sec"><h4>' + esc(ko ? "정적 ELF 분석 결과 (STATIC_CANDIDATE)" : "Static Companion ELF Manifest (STATIC_CANDIDATE)") + '</h4>' +
+        '<div class="pf-meta mono">' +
+        '<span>arch=' + esc(ei.arch || "?") + '</span> · ' +
+        '<span>build_id=' + esc((ei.build_id || "none").slice(0, 16)) + '</span> · ' +
+        '<span>dwarf=' + esc(dw.available ? (dw.truncated ? "truncated" : "complete") : "missing") + '</span> · ' +
+        '<span>globals=' + esc(String(dw.variable_count || 0)) + '</span> · ' +
+        '<span>types=' + esc(String(dw.type_count || 0)) + '</span></div>';
+      if (cands.length) {
+        body += '<div class="pf-chips">' + cands.map(function (c) {
+          return '<span class="pf-chip static" title="' + esc(c.type_name || "") + '">' +
+            esc(c.name) + ' <small>[' + esc(c.runtime_status || "STATIC_ONLY") + ']</small></span>';
+        }).join("") + '</div>';
+      }
+      if (tcands.length) {
+        body += '<div class="pf-sub">' + esc(ko ? "정적 스레드/워커 후보 (실제 TID 아님): " : "Static thread/worker candidates (not live TIDs): ") +
+          tcands.map(function (t) { return '<code>' + esc(t.name) + '</code>'; }).join(", ") + '</div>';
+      }
+      body += '</div>';
+    }
+
+    // Stage 3 & 4: Runtime binding, X-Ray pools, slot expansion, owner threads, live threads
+    if (binding && binding.valid) {
+      var bpi = binding.process_identity || {}, bei = binding.elf_identity || {};
+      body += '<div class="pf-sec" id="pf-runtime-sec"><h4>' + esc(ko ? "실행 프로세스 바인딩 및 런타임 후보" : "Verified Runtime Binding & Candidates") + '</h4>' +
+        '<div class="pf-meta mono">PID ' + esc(String(bpi.pid || "?")) +
+        (bpi.process_name ? ' (' + esc(bpi.process_name) + ')' : '') +
+        ' · Build ID ' + esc((bei.build_id || "verified").slice(0, 16)) + ' · ' + esc(bei.arch || "") + '</div>';
+
+      // Runtime X-Ray Pools
+      var xPools = (xray && xray.categories && xray.categories.memory_pools_and_buffers) || [];
+      if (xPools.length) {
+        body += '<div class="pf-sub"><strong>' + esc(ko ? "메모리 풀 / 버퍼 배열" : "Memory Pools & Buffer Arrays") + '</strong></div><div class="pf-list">' +
+          xPools.slice(0, 12).map(function (p) {
+            var pname = p.name || p.expression || "";
+            var isSel = selBufs.some(function (b) { return b.expression === pname && b.slot_index == null; });
+            return '<div class="pf-row"><span class="mono">' + esc(pname) + '</span>' +
+              '<span class="pf-dim">' + esc(p.type || p.type_name || "") + '</span>' +
+              '<button type="button" class="btn btn-ghost btn-sm" data-act="pf-scan-pool" data-expr="' + esc(pname) + '">' + esc(ko ? "슬롯 펼치기" : "Expand Slots") + '</button>' +
+              '<button type="button" class="btn btn-sm ' + (isSel ? "" : "btn-ghost") + '" data-act="pf-toggle-buf" data-expr="' + esc(pname) + '" data-type="' + esc(p.type || p.type_name || "") + '" data-basis="RUNTIME_XRAY">' +
+              esc(isSel ? (ko ? "선택됨" : "Selected") : (ko ? "전체 풀 선택" : "Select Pool")) + '</button></div>';
+          }).join("") + '</div>';
+      }
+
+      // Expanded Pool Slots
+      if (poolScan && poolScan.pool_summary) {
+        var ps = poolScan.pool_summary, slots = poolScan.slots || [], pExpr = pf.poolScanExpr || "";
+        body += '<div class="pf-sec-in" id="pf-pool-sec"><div class="pf-sub"><strong>' + esc(pExpr) + '</strong> — ' +
+          esc(String(ps.allocated_count || 0) + "/" + String(ps.total_slots || slots.length) + (ko ? " 할당됨" : " allocated")) + '</div>' +
+          '<div class="pf-slots">' + slots.slice(0, 64).map(function (sl, idx) {
+            var sIdx = sl.index != null ? sl.index : idx;
+            var sExpr = pExpr.replace(/^\*/, "") + "[" + sIdx + "]";
+            var inUse = String(sl.status || "").toUpperCase() === "IN_USE" || sl.allocated === true;
+            var isSel = selBufs.some(function (b) { return b.expression === sExpr; });
+            var addr = sl.address || sl.addr || "";
+            var flds = sl.fields ? Object.keys(sl.fields).slice(0, 3).map(function (k) { return k + "=" + sl.fields[k]; }).join(", ") : "";
+            return '<div class="pf-slot ' + (inUse ? "used" : "free") + (isSel ? " sel" : "") + '">' +
+              '<span class="mono">#' + esc(String(sIdx)) + ' ' + esc(sl.status || (inUse ? "IN_USE" : "FREE")) + '</span>' +
+              (addr ? '<span class="pf-dim mono">' + esc(String(addr)) + '</span>' : '') +
+              (flds ? '<span class="pf-dim">' + esc(flds) + '</span>' : '') +
+              '<button type="button" class="btn btn-ghost btn-sm" data-act="pf-owners" data-expr="' + esc(sExpr) + '">' + esc(ko ? "소유 스레드" : "Owners") + '</button>' +
+              '<button type="button" class="btn btn-sm ' + (isSel ? "" : "btn-ghost") + '" data-act="pf-toggle-buf" data-expr="' + esc(sExpr) + '" data-pool="' + esc(pExpr) + '" data-slot="' + esc(String(sIdx)) + '" data-addr="' + esc(String(addr)) + '" data-basis="POOL_SCAN">' +
+              esc(isSel ? "✓" : (ko ? "선택" : "Select")) + '</button></div>';
+          }).join("") + '</div></div>';
+      }
+
+      // Owner threads for selected buffer
+      if (owners && owners.matched_threads) {
+        body += '<div class="pf-sec-in" id="pf-owners-sec"><div class="pf-sub"><strong>' +
+          esc((ko ? "버퍼 소유 스레드 후보: " : "Buffer Owner Thread Candidates: ") + (pf.ownersExpr || "")) + '</strong></div>' +
+          (owners.matched_threads.length
+            ? '<div class="pf-list">' + owners.matched_threads.map(function (m) {
+                var evs = (m.evidence || []).map(function (e) { return e.evidence_kind || ""; }).filter(Boolean);
+                var basis = evs[0] || "STACK_POINTER_REFERENCE";
+                var isSel = selTids.some(function (t) { return Number(t.tid) === Number(m.tid); });
+                return '<div class="pf-row"><span class="mono">TID ' + esc(String(m.tid)) + ' (' + esc(m.thread_name || "") + ')</span>' +
+                  '<span class="pf-chip">' + esc(evs.join(", ") || basis) + '</span>' +
+                  '<button type="button" class="btn btn-sm ' + (isSel ? "" : "btn-ghost") + '" data-act="pf-toggle-tid" data-tid="' + esc(String(m.tid)) + '" data-tname="' + esc(m.thread_name || "") + '" data-basis="' + esc(basis) + '">' +
+                  esc(isSel ? (ko ? "선택됨" : "Selected") : (ko ? "TID 선택" : "Select TID")) + '</button></div>';
+              }).join("") + '</div>'
+            : '<p class="note">' + esc(ko ? "매칭된 소유 스레드가 없습니다." : "No owner threads matched.") + '</p>') +
+          '</div>';
+      }
+
+      // Live Runtime Threads
+      if (threads.length) {
+        body += '<div class="pf-sec-in" id="pf-threads-sec"><div class="pf-sub"><strong>' + esc(ko ? "실행 중인 스레드 (TID 선택)" : "Live Runtime Threads (Select TID)") + '</strong></div>' +
+          '<div class="pf-list">' + threads.slice(0, 24).map(function (th) {
+            var tid = th.tid;
+            var tname = th.name || th.thread_name || "";
+            var st = th.state || "";
+            var frames = th.frames || th.callstack || [];
+            var topF = frames.length ? (frames[0].function || frames[0].symbol || "") : "";
+            var isSel = selTids.some(function (t) { return Number(t.tid) === Number(tid); });
+            return '<div class="pf-row"><span class="mono">TID ' + esc(String(tid)) + '</span>' +
+              '<span>' + esc(tname) + '</span><span class="pf-dim">' + esc(st) + (topF ? " · " + esc(topF) : "") + '</span>' +
+              '<button type="button" class="btn btn-sm ' + (isSel ? "" : "btn-ghost") + '" data-act="pf-toggle-tid" data-tid="' + esc(String(tid)) + '" data-tname="' + esc(tname) + '" data-state="' + esc(st) + '" data-basis="RUNTIME_THREAD_INSPECT">' +
+              esc(isSel ? (ko ? "선택됨" : "Selected") : (ko ? "선택" : "Select")) + '</button></div>';
+          }).join("") + '</div></div>';
+      }
+      body += '</div>';
+    }
+
+    return '<div class="card pf-panel" id="preflight-panel">' + stepHtml + actionsHtml + body + '</div>';
+  }
+
   function renderIdle(ui) {
     var lang = ui.lang, f = ui.form || {}, ssh = f.mode === "ssh";
     function inp(name, cls, ph, label, type) {
@@ -961,7 +1171,7 @@
       '<label class="adv"><input type="checkbox" name="force_fresh"' + (f.force_fresh ? " checked" : "") + '> ' + esc(tr(lang, "force_fresh_chk")) + '</label>' +
       '</div></details></div>' +
       (ui.formError ? '<div class="alert alert-tone tone-fail" role="alert">' + esc(ui.formError) + "</div>" : "") +
-      "</form></div>" + '<div class="recent" id="recent">' + recent + "</div>";
+      "</form>" + renderPreflight(ui) + "</div>" + '<div class="recent" id="recent">' + recent + "</div>";
   }
 
   /* what the live region says: changes only when the phase, a finding or the outcome changes */
@@ -991,7 +1201,7 @@
     }
   }
 
-  var api = { STR: STR, reduce: reduce, render: render, renderIdle: renderIdle, renderChip: renderChip, announce: announce,
+  var api = { STR: STR, reduce: reduce, render: render, renderIdle: renderIdle, renderPreflight: renderPreflight, buildFocusSelection: buildFocusSelection, renderChip: renderChip, announce: announce,
     sortEvents: sortEvents, groupOf: groupOf, counts: counts, fmtMs: fmtMs, fmtBytes: fmtBytes, stageIndex: stageIndex,
     PHASES: PHASES, viewOf: viewOf, fillSlots: fillSlots, backLink: backLink, tr: tr, esc: esc, L: L };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
@@ -1006,7 +1216,7 @@
     set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) { /* storage blocked */ } }
   };
   var ui = { lang: (Q.get("lang") || LS.get("ds-lang") || "ko") === "en" ? "en" : "ko", expanded: {}, open: {}, form: { mode: "local", transport_params: {} }, transports: DEFAULT_TRANSPORTS,
-    elapsed: 0, conn: "ok", jobs: null, jobsState: "", examples: [], now: Date.now() };
+    elapsed: 0, conn: "ok", jobs: null, jobsState: "", examples: [], now: Date.now(), preflight: { selectedBuffers: [], selectedThreads: [], warnings: [] } };
   var events = [], request = null, job = null, replayTimers = [], es = null, pollTimer = null, watchdog = null,
     retries = 0, t0 = 0, tick = null, frozenElapsed = null, lastSpoken = "", gen = 0;
   var main = document.getElementById("main"), chip = document.getElementById("tchip"), live = document.getElementById("live");
@@ -1202,7 +1412,8 @@
       default_check_budget_s: (req.default_check_budget_s !== "" && req.default_check_budget_s != null) ? Number(req.default_check_budget_s) : undefined,
       default_check_max_s: (req.default_check_max_s !== "" && req.default_check_max_s != null) ? Number(req.default_check_max_s) : undefined,
       continue_collected_only: req.continue_collected_only ? true : undefined,
-      force_fresh: req.force_fresh ? true : undefined };
+      force_fresh: req.force_fresh ? true : undefined,
+      focus_selection: req.focus_selection || undefined };
     if (req.mode === "ssh") {
       body.remote_host = req.remote_host; body.ssh_user = req.ssh_user || undefined;
       body.ssh_port = req.ssh_port ? Number(req.ssh_port) : undefined; body.ssh_key = req.ssh_key || undefined;
@@ -1405,6 +1616,126 @@
         s = state();
         var V = viewOf(s, ui.lang);
         copyText(V ? tr(ui.lang, "verdict_prefix") + ": " + V.verdict_word + "\n" + stripTags(V.conclusion_html) : (s.verdict.result || {}).summary || "");
+        break;
+      }
+      case "pf-static": {
+        var f1 = readForm();
+        if (!f1.debug_image) { ui.preflight.error = ui.lang === "ko" ? "비스트립 companion ELF 경로를 입력하세요." : "Enter the non-stripped companion ELF path."; drawNow(); break; }
+        ui.preflight.error = ""; ui.preflight.busyStatic = true; drawNow();
+        getJSON("api/diagnose/preflight/static", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ companion_elf: f1.debug_image }) })
+          .then(function (b) {
+            ui.preflight.busyStatic = false;
+            if (!b || b.success === false) { ui.preflight.error = ((b && b.error && b.error.message) || "Static preflight failed"); }
+            else { ui.preflight.staticManifest = b.manifest || b; ui.preflight.warnings = (ui.preflight.staticManifest && ui.preflight.staticManifest.warnings) || []; }
+            drawNow();
+          }).catch(function () { ui.preflight.busyStatic = false; ui.preflight.error = "Static preflight request failed"; drawNow(); });
+        break;
+      }
+      case "pf-bind": {
+        var f2 = readForm();
+        if (!f2.target) { ui.preflight.error = tr(ui.lang, "need_target"); drawNow(); break; }
+        ui.preflight.error = ""; ui.preflight.busyBind = true; drawNow();
+        resolvePid(f2).then(function (pid) {
+          var reqBody = { pid: pid, companion_elf: f2.debug_image || undefined };
+          if (f2.mode === "ssh") { reqBody.remote_host = f2.remote_host; reqBody.ssh_user = f2.ssh_user || undefined; reqBody.ssh_port = f2.ssh_port ? Number(f2.ssh_port) : undefined; reqBody.ssh_key = f2.ssh_key || undefined; }
+          return Promise.all([
+            getJSON("api/diagnose/preflight/xray", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqBody) }),
+            getJSON("api/diagnose/preflight/threads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqBody) })
+          ]);
+        }).then(function (pair) {
+          ui.preflight.busyBind = false;
+          var xr = pair[0], th = pair[1];
+          if (!xr || xr.success === false) {
+            ui.preflight.error = (xr && xr.error && xr.error.message) || "Runtime binding failed";
+            ui.preflight.binding = null; ui.preflight.xray = null;
+          } else {
+            ui.preflight.binding = xr.binding || null;
+            ui.preflight.xray = xr.xray || null;
+            ui.preflight.warnings = (xr.warnings || []).slice();
+          }
+          if (th && th.success && th.data) {
+            ui.preflight.threads = th.data.threads || [];
+          } else if (th && th.error) {
+            ui.preflight.warnings = (ui.preflight.warnings || []).concat([th.error.message || "Thread inspection unavailable"]);
+          }
+          drawNow();
+        }).catch(function (err) {
+          ui.preflight.busyBind = false;
+          ui.preflight.error = (err && err.message) || "Runtime binding failed";
+          drawNow();
+        });
+        break;
+      }
+      case "pf-scan-pool": {
+        var f3 = readForm(), pExpr = el.getAttribute("data-expr") || "";
+        ui.preflight.error = "";
+        resolvePid(f3).then(function (pid) {
+          var reqBody = { pid: pid, companion_elf: f3.debug_image || undefined, base_expression: pExpr };
+          if (f3.mode === "ssh") { reqBody.remote_host = f3.remote_host; reqBody.ssh_user = f3.ssh_user || undefined; reqBody.ssh_port = f3.ssh_port ? Number(f3.ssh_port) : undefined; reqBody.ssh_key = f3.ssh_key || undefined; }
+          return getJSON("api/diagnose/preflight/pool", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqBody) });
+        }).then(function (b) {
+          if (!b || b.success === false) { ui.preflight.error = (b && b.error && b.error.message) || "Pool scan failed"; }
+          else { ui.preflight.poolScanExpr = pExpr; ui.preflight.poolScan = b.data || null; }
+          drawNow();
+        }).catch(function () { ui.preflight.error = "Pool scan request failed"; drawNow(); });
+        break;
+      }
+      case "pf-owners": {
+        var f4 = readForm(), tExpr = el.getAttribute("data-expr") || "";
+        ui.preflight.error = "";
+        resolvePid(f4).then(function (pid) {
+          var reqBody = { pid: pid, companion_elf: f4.debug_image || undefined, target_expression: tExpr };
+          if (f4.mode === "ssh") { reqBody.remote_host = f4.remote_host; reqBody.ssh_user = f4.ssh_user || undefined; reqBody.ssh_port = f4.ssh_port ? Number(f4.ssh_port) : undefined; reqBody.ssh_key = f4.ssh_key || undefined; }
+          return getJSON("api/diagnose/preflight/owners", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqBody) });
+        }).then(function (b) {
+          if (!b || b.success === false) { ui.preflight.error = (b && b.error && b.error.message) || "Owner lookup failed"; }
+          else { ui.preflight.ownersExpr = tExpr; ui.preflight.owners = b.data || null; }
+          drawNow();
+        }).catch(function () { ui.preflight.error = "Owner lookup request failed"; drawNow(); });
+        break;
+      }
+      case "pf-toggle-buf": {
+        var bExpr = el.getAttribute("data-expr") || "";
+        var curB = ui.preflight.selectedBuffers || [];
+        var ixB = curB.findIndex(function (x) { return x.expression === bExpr; });
+        if (ixB >= 0) curB.splice(ixB, 1);
+        else curB.push({
+          expression: bExpr,
+          symbol_path: bExpr,
+          type_name: el.getAttribute("data-type") || "",
+          pool_expression: el.getAttribute("data-pool") || undefined,
+          slot_index: el.getAttribute("data-slot") != null && el.getAttribute("data-slot") !== "" ? Number(el.getAttribute("data-slot")) : undefined,
+          runtime_address_ref: el.getAttribute("data-addr") || undefined,
+          evidence_basis: el.getAttribute("data-basis") || "RUNTIME_XRAY"
+        });
+        ui.preflight.selectedBuffers = curB;
+        drawNow();
+        break;
+      }
+      case "pf-toggle-tid": {
+        var tidV = Number(el.getAttribute("data-tid"));
+        var curT = ui.preflight.selectedThreads || [];
+        var ixT = curT.findIndex(function (x) { return Number(x.tid) === tidV; });
+        if (ixT >= 0) curT.splice(ixT, 1);
+        else curT.push({
+          tid: tidV,
+          thread_name: el.getAttribute("data-tname") || "",
+          state: el.getAttribute("data-state") || "",
+          evidence_basis: el.getAttribute("data-basis") || "RUNTIME_THREAD_INSPECT"
+        });
+        ui.preflight.selectedThreads = curT;
+        drawNow();
+        break;
+      }
+      case "pf-clear-focus":
+        ui.preflight.selectedBuffers = [];
+        ui.preflight.selectedThreads = [];
+        drawNow();
+        break;
+      case "pf-run-focused": {
+        var f5 = readForm();
+        var focusObj = buildFocusSelection(ui);
+        start(Object.assign({}, f5, { focus_selection: focusObj }));
         break;
       }
       default:

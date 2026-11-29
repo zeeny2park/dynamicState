@@ -314,3 +314,49 @@ test("the course of the diagnosis from the view is drawn under the checks, once,
     }
   }
 });
+
+
+test("Phase 1 preflight workflow renders all 5 stages and builds validated focus_selection", () => {
+  const uiState = {
+    lang: "ko",
+    form: { mode: "local", target: "4242", debug_image: "/tmp/pool_target_nostrip" },
+    preflight: {
+      staticManifest: {
+        elf_identity: { arch: "x86_64", build_id: "abcdef1234567890", has_dwarf: true },
+        dwarf: { available: true, truncated: false, variable_count: 8, type_count: 5 },
+        buffer_pool_candidates: [{ name: "gpMem", type_name: "MemPool*", runtime_status: "STATIC_ONLY" }],
+        thread_entry_candidates: [{ name: "worker_thread_func" }],
+      },
+      binding: {
+        valid: true,
+        process_identity: { pid: 4242, process_name: "pool_target", process_start_time: 1001 },
+        elf_identity: { companion_elf: "/tmp/pool_target_nostrip", arch: "x86_64", build_id: "abcdef1234567890" },
+        module_build_ids: { "/tmp/pool_target_nostrip": "abcdef1234567890" },
+      },
+      xray: { categories: { memory_pools_and_buffers: [{ name: "gpMem", type: "MemPool*" }] } },
+      poolScanExpr: "*gpMem",
+      poolScan: {
+        pool_summary: { total_slots: 32, allocated_count: 7 },
+        slots: Array.from({ length: 10 }, (_, i) => ({ index: i, status: i === 9 ? "IN_USE" : "FREE", address: "0x1000", fields: { size: 1280 } })),
+      },
+      ownersExpr: "gpMem[9]",
+      owners: { matched_threads: [{ tid: 4243, thread_name: "buf9_worker", evidence: [{ evidence_kind: "STACK_POINTER_REFERENCE" }] }] },
+      threads: [{ tid: 4243, name: "buf9_worker", state: "S", frames: [{ function: "hold_buffer_on_stack" }] }],
+      selectedBuffers: [{ expression: "gpMem[9]", symbol_path: "gpMem[9]", pool_expression: "*gpMem", slot_index: 9, evidence_basis: "POOL_SCAN" }],
+      selectedThreads: [{ tid: 4243, thread_name: "buf9_worker", evidence_basis: "STACK_POINTER_REFERENCE" }],
+    },
+  };
+  const html = UI.renderIdle(uiState);
+  assert.match(html, /preflight-panel/);
+  assert.match(html, /STATIC_ONLY/);
+  assert.match(html, /gpMem/);
+  assert.match(html, /buf9_worker/);
+  assert.match(html, /STACK_POINTER_REFERENCE/);
+  const focus = UI.buildFocusSelection(uiState);
+  assert.equal(focus.schema_version, "1.0");
+  assert.equal(focus.mode, "combined");
+  assert.equal(focus.target.pid, 4242);
+  assert.equal(focus.buffers[0].expression, "gpMem[9]");
+  assert.equal(focus.buffers[0].slot_index, 9);
+  assert.equal(focus.threads[0].tid, 4243);
+});

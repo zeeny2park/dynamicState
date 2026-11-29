@@ -1343,6 +1343,7 @@ class AdaptiveInvestigationSession:
         budget_limits: Optional[ObservationBudgetLimits] = None,
         symptom_fields: Any = None,
         default_check_budget: Any = None,
+        focus_selection: Optional[Dict[str, Any]] = None,
         _persist_on_create: bool = True,
     ):
         from .symptom_interpretation import parse_symptom_fields
@@ -1373,6 +1374,41 @@ class AdaptiveInvestigationSession:
         self.observation_duration = observation_duration or 1.0
         self.target_recipe = target_recipe
         self.target_expressions = list(target_expressions or [])
+        self.focus_selection: Optional[Dict[str, Any]] = None
+        self.focus_application: Optional[Dict[str, Any]] = None
+        if isinstance(focus_selection, dict):
+            from .preflight_focus import normalize_and_validate_focus_selection
+            self.focus_selection = normalize_and_validate_focus_selection(focus_selection)
+            for _b in self.focus_selection.get("buffers") or []:
+                _expr = str(_b.get("expression") or _b.get("symbol_path") or "").strip()
+                if _expr and _expr not in self.target_expressions:
+                    self.target_expressions.append(_expr)
+            self.focus_application = {
+                "schema_version": self.focus_selection.get("schema_version", "1.0"),
+                "status": "pending",
+                "mode": self.focus_selection.get("mode", "auto"),
+                "focus_digest": self.focus_selection.get("selection_digest", ""),
+                "selected_buffers": [
+                    {
+                        "expression": b.get("expression"),
+                        "type_name": b.get("type_name"),
+                        "pool_expression": b.get("pool_expression"),
+                        "slot_index": b.get("slot_index"),
+                        "evidence_basis": b.get("evidence_basis"),
+                    }
+                    for b in (self.focus_selection.get("buffers") or [])
+                ],
+                "selected_threads": [
+                    {
+                        "tid": t.get("tid"),
+                        "thread_name": t.get("thread_name"),
+                        "evidence_basis": t.get("evidence_basis"),
+                    }
+                    for t in (self.focus_selection.get("threads") or [])
+                ],
+                "prioritized_recipes": [],
+                "evidence_basis": list(self.focus_selection.get("evidence_basis") or []),
+            }
         self.recipe_thresholds = dict(recipe_thresholds or {})
 
         # Budget Tracker
@@ -1398,6 +1434,8 @@ class AdaptiveInvestigationSession:
             corpus_dir=self.corpus_dir,
             budget_tracker=self.budget_tracker,
         )
+        if self.focus_selection is not None:
+            self.evidence_provider.focus_selection = self.focus_selection
         # IMP-010: thread time-series sampling is configurable through the recipe thresholds
         self.evidence_provider.thread_sampling_overrides = {
             k: v for k, v in self.recipe_thresholds.items()
@@ -1850,11 +1888,70 @@ class AdaptiveInvestigationSession:
                         self.plan.steps.insert(0, override_step)
                 self.plan.total_steps = len(self.plan.steps)
 
+            # Incorporate validated runtime focus_selection into planning priority
+            # (prioritizes matching domain recipes while preserving essential baseline & cross-domain checks;
+            # user selection itself is NOT diagnostic evidence and never inflates confidence).
+            if self.focus_selection and self.plan:
+                _sel_bufs = list(self.focus_selection.get("buffers") or [])
+                _sel_thrs = list(self.focus_selection.get("threads") or [])
+                _want_rids: List[str] = []
+                if _sel_bufs:
+                    _want_rids.extend([
+                        "RECIPE_INCONSISTENT_RELATED_VARIABLES" if len(_sel_bufs) >= 2 else "RECIPE_UNEXPECTED_VARIABLE_CHANGES",
+                        "RECIPE_MEMORY_LEAK_OR_GROWTH",
+                        "RECIPE_HEAP_CORRUPTION",
+                    ])
+                if _sel_thrs:
+                    _want_rids.extend([
+                        "RECIPE_THREAD_DEADLOCK",
+                        "RECIPE_LOCK_CONTENTION",
+                        "RECIPE_THREAD_STALL",
+                    ])
+                _existing_by_rid = {s.recipe_id: s for s in self.plan.steps}
+                _prioritized: List[str] = []
+                _insert_pos = 0
+                for _rid in _want_rids:
+                    if _rid in _prioritized:
+                        continue
+                    if _rid in _existing_by_rid:
+                        _st = _existing_by_rid[_rid]
+                        self.plan.steps.remove(_st)
+                        _st.priority = 1
+                        _st.rationale = f"[Focus] {_st.rationale}"
+                        self.plan.steps.insert(_insert_pos, _st)
+                        _insert_pos += 1
+                        _prioritized.append(_rid)
+                    else:
+                        _rm = self.recipe_registry.get_recipe(_rid)
+                        if _rm is not None:
+                            _fst = InvestigationStep(
+                                step_id=f"step_focus_{len(self.plan.steps)+1:02d}",
+                                recipe_id=_rm.recipe_id,
+                                recipe_name=f"[Focus] {_rm.name}",
+                                category=_rm.problem_category,
+                                domain=_rm.domain,
+                                rationale=f"User focus selection prioritization ({self.focus_selection.get('mode')})",
+                                priority=1,
+                                cost_score=0.9,
+                                safety_score=1.0,
+                                expected_info_gain=0.85,
+                                multi_factor_score=0.85,
+                            )
+                            self.plan.steps.insert(_insert_pos, _fst)
+                            _insert_pos += 1
+                            _prioritized.append(_rid)
+                self.plan.total_steps = len(self.plan.steps)
+                if self.focus_application is not None:
+                    self.focus_application["prioritized_recipes"] = list(_prioritized)
+                    self.focus_application["status"] = "applied" if _prioritized else "unavailable"
+
             self._mark_and_order_default_checks()
             self._record_timeline_event("PLAN_GENERATED", {
                 "total_steps": self.plan.total_steps,
                 "rationale": self.plan.plan_rationale,
                 "has_expert_overrides": bool(self.expert_overrides),
+                "has_focus_selection": bool(self.focus_selection),
+                "focus_digest": (self.focus_selection or {}).get("selection_digest"),
             })
             self.state = STATE_COLLECTING
             return {"action": "PLAN", "state": self.state, "plan": self.plan.to_dict()}
@@ -4676,6 +4773,8 @@ class AdaptiveInvestigationSession:
             "checks": part("checks", lambda: [c.to_dict() for c in self.checks]),
             "competing_hypotheses": [h.to_dict() for h in self.competing_hypotheses],
             "default_check_budget": self.default_check_budget.to_dict(),
+            "focus_selection": self.focus_selection,
+            "focus_application": self.focus_application,
             "followup_decisions": self.followup_decisions,
             "precollected_state": self.evidence_provider.export_precollected_state() if hasattr(self.evidence_provider, "export_precollected_state") else {},
         }
@@ -4761,8 +4860,11 @@ class AdaptiveInvestigationSession:
             corpus_dir=data.get("corpus_dir"),
             symptom_fields=data.get("symptom_fields"),
             default_check_budget=data.get("default_check_budget"),
+            focus_selection=data.get("focus_selection"),
             _persist_on_create=False,
         )
+        if isinstance(data.get("focus_application"), dict):
+            sess.focus_application = dict(data["focus_application"])
         sess.state = data.get("state", STATE_CREATED)
         sess.is_paused = bool(data.get("is_paused", False))
         sess.timeline = list(data.get("timeline", []))
@@ -4893,6 +4995,7 @@ class ExpertDiagnosticEngine:
         budget_limits: Optional[ObservationBudgetLimits] = None,
         symptom_fields: Any = None,
         default_check_budget: Any = None,
+        focus_selection: Optional[Dict[str, Any]] = None,
     ) -> AdaptiveInvestigationSession:
         """Launches a new adaptive investigation session (symptom_fields: optional structured symptom input)."""
         inv_id = investigation_id or f"inv_{uuid.uuid4().hex[:12]}"
@@ -4914,6 +5017,7 @@ class ExpertDiagnosticEngine:
             budget_limits=budget_limits,
             symptom_fields=symptom_fields,
             default_check_budget=default_check_budget,
+            focus_selection=focus_selection,
         )
         self.sessions[inv_id] = session
         factory = self.session_listener_factory
@@ -5043,11 +5147,34 @@ class ExpertDiagnosticEngine:
         additional_samples: int = 200,
         disable_default_check_budget: bool = True,
         max_steps: Optional[int] = None,
+        focus_selection: Optional[Dict[str, Any]] = None,
     ) -> AdaptiveInvestigationSession:
         """Loads an existing session by ID and continues diagnosing from already-collected data."""
         sess = self.get_session(investigation_id)
         if sess is None:
             raise ValueError(f"Investigation session '{investigation_id}' not found in {self.corpus_dir}")
+        if focus_selection is not None:
+            from .preflight_focus import normalize_and_validate_focus_selection
+            req_focus = normalize_and_validate_focus_selection(focus_selection)
+            orig_focus = getattr(sess, "focus_selection", None)
+            if orig_focus is not None:
+                if req_focus.get("selection_digest") != orig_focus.get("selection_digest"):
+                    raise ValueError(
+                        f"Resume focus_selection digest mismatch: original={orig_focus.get('selection_digest')}, "
+                        f"requested={req_focus.get('selection_digest')}"
+                    )
+                orig_bid = (orig_focus.get("debug_image") or {}).get("build_id") or ""
+                req_bid = (req_focus.get("debug_image") or {}).get("build_id") or ""
+                if orig_bid and req_bid and orig_bid != req_bid:
+                    raise ValueError(f"Resume Build ID mismatch: original={orig_bid}, requested={req_bid}")
+                orig_pi = (orig_focus.get("target") or {}).get("process_identity") or {}
+                req_pi = (req_focus.get("target") or {}).get("process_identity") or {}
+                if orig_pi.get("process_start_time") and req_pi.get("process_start_time") and orig_pi["process_start_time"] != req_pi["process_start_time"]:
+                    raise ValueError("Resume process_identity mismatch: process_start_time changed")
+            else:
+                raise ValueError(
+                    "Cannot attach a new focus_selection when resuming an investigation originally started without focus"
+                )
         factory = self.session_listener_factory
         if factory is not None:
             try:
@@ -5529,6 +5656,7 @@ def diagnose(
     force_fresh: bool = False,
     compare_baseline: Optional[str] = None,
     broad_fallback: bool = True,
+    focus_selection: Optional[Dict[str, Any]] = None,
 ) -> DiagnoseResult:
     """Diagnose live process ``pid`` end to end in one call and return a :class:`DiagnoseResult`.
 
@@ -5666,7 +5794,8 @@ def diagnose(
                              default_check_max_s=default_check_max_s, enable_tracing=enable_tracing,
                              resume_investigation_id=resume_investigation_id,
                              continue_collected_only=continue_collected_only,
-                             force_fresh=force_fresh)
+                             force_fresh=force_fresh,
+                             focus_selection=focus_selection)
         # If a narrow free-text symptom returned INCONCLUSIVE with no findings and no hard blocker,
         # run a single broad-screening fallback when budget permits so generic phrasing never hides a fault.
         _norm_sym = (symptom or "").strip().lower()
@@ -5761,6 +5890,7 @@ def _diagnose_run(
     continue_collected_only: bool = False,
     force_fresh: bool = False,
     compare_baseline: Optional[str] = None,
+    focus_selection: Optional[Dict[str, Any]] = None,
 ) -> DiagnoseResult:
     res = _new_diagnose_result(pid, debug_image)
     res.target.update(extra_target)
@@ -5896,6 +6026,27 @@ def _diagnose_run(
         if remote:
             nc.extend(_remote_target_gaps(adapter, pre_nc))
 
+        validated_focus: Optional[Dict[str, Any]] = None
+        if focus_selection is not None:
+            from .preflight_focus import revalidate_focus_selection_against_target
+            if continue_collected_only:
+                from .preflight_focus import normalize_and_validate_focus_selection, FocusSelectionError
+                try:
+                    validated_focus = normalize_and_validate_focus_selection(focus_selection)
+                except FocusSelectionError as fexc:
+                    nc.append({"kind": "stale_focus_selection", "item": "focus_selection", "reason": f"{fexc.code}: {fexc.message}"})
+                    res.target["focus_selection"] = {"status": "rejected", "error_code": fexc.code, "error": fexc.message}
+                    return _finish(f"Selected focus rejected: {fexc.message}. No conclusion was reached.")
+            else:
+                f_ok, f_err, f_detail = revalidate_focus_selection_against_target(
+                    focus_selection, adapter=adapter, pid=pid, debug_image=debug_image
+                )
+                if not f_ok:
+                    nc.append({"kind": "stale_focus_selection", "item": "focus_selection", "reason": str(f_err)})
+                    res.target["focus_selection"] = {"status": "rejected", "error": str(f_err), **f_detail}
+                    return _finish(f"Selected focus rejected: {f_err}. No conclusion was reached.")
+                validated_focus = f_detail
+
         engine = engine or ExpertDiagnosticEngine(corpus_dir=corpus_dir)
         limits = ObservationBudgetLimits(max_wall_clock_ms=float(time_limit_s) * 1000.0) if time_limit_s else None
         if limits is None and remote:
@@ -5949,6 +6100,7 @@ def _diagnose_run(
                         additional_wall_clock_s=float(time_limit_s or REMOTE_DEFAULT_TIME_LIMIT_S),
                         disable_default_check_budget=(default_check_budget_s is None and default_check_max_s is None),
                         max_steps=max_steps,
+                        focus_selection=validated_focus,
                     )
                     res.investigation_id = session.investigation_id
                     conclusion = session.conclusion
@@ -5958,6 +6110,7 @@ def _diagnose_run(
                         pid=pid, companion_elf=debug_image, adapter=adapter, budget_limits=limits,
                         symptom_fields=symptom_fields,
                         default_check_budget=DefaultCheckBudget.resolve(default_check_budget_s, default_check_max_s),
+                        focus_selection=validated_focus,
                     )
                     res.investigation_id = session.investigation_id
                     if getattr(session, "budget_tracker", None) is not None:
@@ -6007,6 +6160,8 @@ def _diagnose_run(
             })
 
         res.state = session.state
+        if getattr(session, "focus_application", None) is not None:
+            res.target["focus_selection"] = dict(session.focus_application)
         if session.classification_result is not None and session.classification_result.interpretation:
             res.symptom_interpretation = dict(session.classification_result.interpretation)
         res.stop_reason = conclusion.stop_reason if conclusion else None
