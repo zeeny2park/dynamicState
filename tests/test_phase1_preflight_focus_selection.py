@@ -374,7 +374,7 @@ class TestPhase1PreflightAndFocusSelection(unittest.TestCase):
         sess_b._step_assess()
         sess_b._step_plan()
         self.assertIn("gpMem->buffers[9]", sess_b.target_expressions)
-        self.assertEqual(sess_b.focus_application["status"], "applied")
+        self.assertEqual(sess_b.focus_application["status"], "planned")
         self.assertTrue(sess_b.focus_application["prioritized_recipes"])
         # Essential baseline checks must remain in the plan (never hard-filtered out)
         planned_rids = [s.recipe_id for s in sess_b.plan.steps]
@@ -396,7 +396,7 @@ class TestPhase1PreflightAndFocusSelection(unittest.TestCase):
         sess_t._step_classify()
         sess_t._step_assess()
         sess_t._step_plan()
-        self.assertEqual(sess_t.focus_application["status"], "applied")
+        self.assertEqual(sess_t.focus_application["status"], "planned")
         self.assertTrue(any("THREAD" in r or "LOCK" in r for r in sess_t.focus_application["prioritized_recipes"]))
 
         # Combined buffer + owner-thread selection
@@ -444,7 +444,7 @@ class TestPhase1PreflightAndFocusSelection(unittest.TestCase):
                 "schema_version": "1.0",
                 "buffers": [{"expression": "gpMem", "evidence_basis": "STATIC_ONLY"}],
             })
-        self.assertEqual(ctx2.exception.code, "STATIC_ONLY_NOT_SELECTABLE_AS_RUNTIME")
+        self.assertEqual(ctx2.exception.code, "STATIC_CANDIDATE_NOT_ALLOWED")
 
         # Static TID rejected
         with self.assertRaises(FocusSelectionError) as ctx3:
@@ -538,6 +538,224 @@ class TestPhase1PreflightAndFocusSelection(unittest.TestCase):
             self.assertTrue(sdata["success"])
             mock_ssh.assert_not_called()
 
+
+    def _find_buf9_worker_tid(self) -> int:
+        st, own = self._http("POST", "/api/diagnose/preflight/owners", {
+            "pid": self.proc.pid,
+            "companion_elf": self.bin_path,
+            "target_expression": "gpMem->buffers[9]",
+        })
+        self.assertEqual(st, 200)
+        self.assertTrue(own["success"], own)
+        for m in own["data"]["matched_threads"]:
+            if m.get("thread_name") == "buf9_worker":
+                return int(m["tid"])
+        self.fail(f"buf9_worker TID not found in {own}")
+
+    def test_08_buffer_thread_and_combined_focus_actually_consumed_by_collectors_and_reports(self) -> None:
+        from extractor.incident_report import export_incident_report, result_from_session, session_report_extras
+
+        worker_tid = self._find_buf9_worker_tid()
+        self.assertNotEqual(worker_tid, self.proc.pid, "Must test the actual buf9_worker TID, not only leader PID")
+
+        # 1. Buffer-only focus: gpMem->buffers[9] actually evaluated by RuntimeEvidenceProvider
+        buf_focus = self._build_live_focus(buffers=[{
+            "expression": "gpMem->buffers[9]",
+            "symbol_path": "gpMem->buffers[9]",
+            "type_name": "BufferSlot",
+            "pool_expression": "*gpMem",
+            "slot_index": 9,
+            "evidence_basis": "POOL_SCAN",
+        }])
+        eng1 = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p11_buf"))
+        sess1 = eng1.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=buf_focus,
+        )
+        sess1._step_classify()
+        sess1._step_assess()
+        sess1._step_plan()
+        self.assertEqual(sess1.focus_application["status"], "planned")
+        sess1._execute_focus_collection()
+        self.assertEqual(sess1.focus_application["status"], "applied")
+        self.assertEqual(len(sess1.focus_application["inspected_buffers"]), 1)
+        ib = sess1.focus_application["inspected_buffers"][0]
+        self.assertEqual(ib["expression"], "gpMem->buffers[9]")
+        self.assertEqual(ib["fields"].get("size"), 1280)
+        self.assertEqual(ib["fields"].get("in_use"), 1)
+        self.assertTrue(sess1.focus_application["evidence_ids"])
+        # Evidence records and TypedEvidence emitted into session
+        self.assertTrue(any(r.evidence_id in sess1.focus_application["evidence_ids"] for r in sess1.collected_evidence_records))
+        self.assertTrue(any(e.get("recipe_id") == "FOCUS_RUNTIME_COLLECTION" and "typed_evidence" in e for e in sess1.collected_evidence))
+
+        # 2. Thread-only focus: actual buf9_worker TID inspected by RuntimeEvidenceProvider
+        thr_focus = self._build_live_focus(threads=[{
+            "tid": worker_tid,
+            "thread_name": "buf9_worker",
+            "evidence_basis": "RUNTIME_THREAD_INSPECT",
+        }])
+        eng2 = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p11_thr"))
+        sess2 = eng2.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=thr_focus,
+        )
+        sess2._step_classify()
+        sess2._step_assess()
+        sess2._step_plan()
+        sess2._execute_focus_collection()
+        self.assertEqual(sess2.focus_application["status"], "applied")
+        self.assertEqual(len(sess2.focus_application["inspected_threads"]), 1)
+        it = sess2.focus_application["inspected_threads"][0]
+        self.assertEqual(it["tid"], worker_tid)
+        self.assertEqual(it["thread_name"], "buf9_worker")
+
+        # 3. Combined buffer + owner-thread focus: observed relationship + full HTML/Markdown/JSON report
+        comb_focus = self._build_live_focus(
+            buffers=[{
+                "expression": "gpMem->buffers[9]",
+                "symbol_path": "gpMem->buffers[9]",
+                "type_name": "BufferSlot",
+                "pool_expression": "*gpMem",
+                "slot_index": 9,
+                "evidence_basis": "POOL_SCAN",
+            }],
+            threads=[{
+                "tid": worker_tid,
+                "thread_name": "buf9_worker",
+                "evidence_basis": "STACK_POINTER_REFERENCE",
+            }],
+        )
+        eng3 = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p11_comb"))
+        res = diagnose(
+            self.proc.pid,
+            debug_image=self.bin_path,
+            symptom="general health check",
+            engine=eng3,
+            time_limit_s=10.0,
+            focus_selection=comb_focus,
+        )
+        fs_out = res.target["focus_selection"]
+        self.assertEqual(fs_out["status"], "applied")
+        self.assertEqual(fs_out["binding_verification_status"], "VERIFIED")
+        self.assertTrue(fs_out["observed_relationships"], f"Expected observed buffer-thread relationship, got {fs_out}")
+        self.assertTrue(any(r["tid"] == worker_tid for r in fs_out["observed_relationships"]))
+
+        # Verify official HTML / Markdown / JSON reports contain real focus state
+        sess3 = eng3.get_session(res.investigation_id)
+        rfs = result_from_session(sess3)
+        self.assertEqual(rfs["target"]["focus_selection"]["status"], "applied")
+        extras = session_report_extras(sess3, sess3.build_diagnostic_report().to_dict())
+        self.assertEqual(extras["focus_application"]["focus_digest"], comb_focus["selection_digest"])
+        exported = export_incident_report(session=sess3, language="en")
+        self.assertIn("Selected Focus", exported["report_markdown"])
+        self.assertIn("gpMem->buffers[9]", exported["report_markdown"])
+        self.assertIn("focus-summary", exported["report_html"])
+        self.assertIn(comb_focus["selection_digest"][:12], exported["report_html"])
+
+    def test_09_foreign_tid_static_candidate_forged_provenance_and_partial_failure(self) -> None:
+        # STATIC_CANDIDATE rejected for buffers
+        with self.assertRaises(FocusSelectionError) as ctx_sc:
+            normalize_and_validate_focus_selection({
+                "schema_version": "1.0",
+                "buffers": [{"expression": "gpMem", "evidence_basis": "STATIC_CANDIDATE"}],
+            })
+        self.assertEqual(ctx_sc.exception.code, "STATIC_CANDIDATE_NOT_ALLOWED")
+
+        # Pool/slot inconsistency rejected
+        with self.assertRaises(FocusSelectionError) as ctx_sl:
+            normalize_and_validate_focus_selection({
+                "schema_version": "1.0",
+                "buffers": [{"expression": "gpMem->buffers[9]", "pool_expression": "*gpMem", "slot_index": 3, "evidence_basis": "POOL_SCAN"}],
+            })
+        self.assertEqual(ctx_sl.exception.code, "INCONSISTENT_SLOT_INDEX")
+
+        # PID consistency across target.pid and process_identity.pid enforced
+        with self.assertRaises(FocusSelectionError) as ctx_pid:
+            normalize_and_validate_focus_selection({
+                "schema_version": "1.0",
+                "target": {"pid": self.proc.pid, "process_identity": {"pid": self.proc.pid + 99}},
+                "buffers": [{"expression": "gpMem->buffers[9]", "evidence_basis": "POOL_SCAN"}],
+            })
+        self.assertEqual(ctx_pid.exception.code, "TARGET_PID_MISMATCH")
+
+        # Foreign TID rejected immediately before diagnosis
+        foreign_focus = self._build_live_focus(threads=[{
+            "tid": 999999,
+            "thread_name": "foreign_worker",
+            "evidence_basis": "RUNTIME_THREAD_INSPECT",
+        }])
+        ok, err, det = revalidate_focus_selection_against_target(
+            foreign_focus, adapter=LocalTargetAdapter(), pid=self.proc.pid, debug_image=self.bin_path
+        )
+        self.assertFalse(ok)
+        self.assertEqual(det["error_code"], "STALE_OR_FOREIGN_TID")
+
+        # Forged preflight_token / unobserved buffer expression rejected over HTTP
+        st_x, xr = self._http("POST", "/api/diagnose/preflight/xray", {"pid": self.proc.pid, "companion_elf": self.bin_path})
+        self.assertEqual(st_x, 200)
+        tok = xr["preflight_token"]
+        forged_focus = self._build_live_focus(buffers=[{
+            "expression": "g_forged_nonexistent_buf[0]",
+            "symbol_path": "g_forged_nonexistent_buf[0]",
+            "evidence_basis": "POOL_SCAN",
+        }])
+        forged_focus.pop("selection_digest", None)
+        forged_focus["preflight_token"] = tok
+        st_d, d_res = self._http("POST", "/api/diagnose", {
+            "pid": self.proc.pid,
+            "debug_image": self.bin_path,
+            "focus_selection": forged_focus,
+        })
+        self.assertEqual(st_d, 200)
+        self.assertFalse(d_res["success"])
+        self.assertEqual(d_res["error"]["code"], "FORGED_OR_STALE_PREFLIGHT_PROVENANCE")
+
+        # Partial failure: one valid buffer + one unresolvable expression -> partially_applied, valid buffer preserved
+        part_focus = self._build_live_focus(buffers=[
+            {"expression": "gpMem->buffers[9]", "symbol_path": "gpMem->buffers[9]", "pool_expression": "*gpMem", "slot_index": 9, "evidence_basis": "POOL_SCAN"},
+            {"expression": "g_does_not_exist_xyz", "symbol_path": "g_does_not_exist_xyz", "evidence_basis": "RUNTIME_XRAY"},
+        ])
+        eng_p = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p11_part"))
+        sess_p = eng_p.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=part_focus,
+        )
+        sess_p._step_classify()
+        sess_p._step_assess()
+        sess_p._step_plan()
+        sess_p._execute_focus_collection()
+        self.assertEqual(sess_p.focus_application["status"], "partially_applied")
+        self.assertEqual(len(sess_p.focus_application["inspected_buffers"]), 1)
+        self.assertEqual(len(sess_p.focus_application["unresolved_buffers"]), 1)
+
+    def test_10_missing_remote_build_id_unverified_and_transport_no_local_fallback(self) -> None:
+        # Missing remote Build ID -> UNVERIFIED (never silently VERIFIED!)
+        fake_remote = mock.Mock()
+        fake_remote.is_remote.return_value = True
+        fake_remote.check_liveness.return_value = True
+        fake_remote.get_process_identity.return_value = {"pid": 5555, "process_start_time": 12345}
+        fake_remote.get_target_binary_identity.return_value = None
+        fake_remote.get_proc_maps.return_value = []
+        res_unv = validate_companion_elf_binding(fake_remote, 5555, self.bin_path)
+        self.assertFalse(res_unv["valid"])
+        self.assertEqual(res_unv["verification_status"], "UNVERIFIED")
+        self.assertEqual(res_unv["error_code"], "TARGET_BUILD_ID_UNAVAILABLE")
+
+        # Unknown/unsupported non-local transport must NEVER fall back to LocalTargetAdapter
+        st, bad_tp = self._http("POST", "/api/diagnose/preflight/xray", {
+            "pid": self.proc.pid,
+            "companion_elf": self.bin_path,
+            "transport": "unsupported_transport_xyz",
+        })
+        self.assertEqual(st, 200)
+        self.assertFalse(bad_tp["success"])
+        self.assertEqual(bad_tp["error"]["code"], "INVALID_TARGET")
 
 if __name__ == "__main__":
     unittest.main()

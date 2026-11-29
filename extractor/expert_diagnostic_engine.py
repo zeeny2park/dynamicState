@@ -1383,9 +1383,13 @@ class AdaptiveInvestigationSession:
                 _expr = str(_b.get("expression") or _b.get("symbol_path") or "").strip()
                 if _expr and _expr not in self.target_expressions:
                     self.target_expressions.append(_expr)
+            _bver = focus_selection.get("_binding_verification") if isinstance(focus_selection, dict) else None
+            self._focus_collected = False
             self.focus_application = {
                 "schema_version": self.focus_selection.get("schema_version", "1.0"),
                 "status": "pending",
+                "binding_verification_status": (_bver.get("verification_status") if isinstance(_bver, dict) else "UNVERIFIED"),
+                "binding_reasons": (list(_bver.get("reasons") or []) if isinstance(_bver, dict) else []),
                 "mode": self.focus_selection.get("mode", "auto"),
                 "focus_digest": self.focus_selection.get("selection_digest", ""),
                 "selected_buffers": [
@@ -1407,6 +1411,14 @@ class AdaptiveInvestigationSession:
                     for t in (self.focus_selection.get("threads") or [])
                 ],
                 "prioritized_recipes": [],
+                "planned_focused_checks": [],
+                "executed_focused_checks": [],
+                "inspected_buffers": [],
+                "unresolved_buffers": [],
+                "inspected_threads": [],
+                "unresolved_threads": [],
+                "observed_relationships": [],
+                "evidence_ids": [],
                 "evidence_basis": list(self.focus_selection.get("evidence_basis") or []),
             }
         self.recipe_thresholds = dict(recipe_thresholds or {})
@@ -1943,7 +1955,11 @@ class AdaptiveInvestigationSession:
                 self.plan.total_steps = len(self.plan.steps)
                 if self.focus_application is not None:
                     self.focus_application["prioritized_recipes"] = list(_prioritized)
-                    self.focus_application["status"] = "applied" if _prioritized else "unavailable"
+                    _planned_fc = [f"FOCUS_BUFFER:{b.get('expression')}" for b in _sel_bufs if b.get("expression")] + [
+                        f"FOCUS_THREAD:{t.get('tid')}" for t in _sel_thrs if t.get("tid") is not None
+                    ]
+                    self.focus_application["planned_focused_checks"] = _planned_fc
+                    self.focus_application["status"] = "planned" if (_planned_fc or _prioritized) else "unavailable"
 
             self._mark_and_order_default_checks()
             self._record_timeline_event("PLAN_GENERATED", {
@@ -2514,7 +2530,102 @@ class AdaptiveInvestigationSession:
         )
         return reason
 
+    def _execute_focus_collection(self) -> None:
+        """Consume selected focus buffers & TIDs through RuntimeEvidenceProvider and record real TypedEvidence."""
+        if not self.focus_selection or getattr(self, "_focus_collected", False):
+            return
+        self._focus_collected = True
+        if not self.pid or self.pid <= 0 or not hasattr(self.evidence_provider, "collect_focus_observations"):
+            if self.focus_application is not None:
+                self.focus_application["status"] = "unavailable"
+            return
+        try:
+            cur_epoch = (self.plan.current_step_index + 1) if self.plan else 1
+            f_obs, f_recs = self.evidence_provider.collect_focus_observations(
+                pid=int(self.pid),
+                companion_elf=self.companion_elf,
+                focus_selection=self.focus_selection,
+                epoch_id=cur_epoch,
+            )
+            self.collected_evidence_records.extend(f_recs)
+            # Attach factual TypedEvidence (POLARITY_NEUTRAL: user selection never inflates confidence)
+            from .typed_evidence import POLARITY_NEUTRAL, TYPED_EVIDENCE_KEY, TypedEvidence
+            te = TypedEvidence(
+                kind="focus_selection_observation",
+                rule="FOCUS_RUNTIME_COLLECTION",
+                category="FOCUS_OBSERVATION",
+                polarity=POLARITY_NEUTRAL,
+                measured={
+                    "inspected_buffers_count": len(f_obs.get("inspected_buffers") or []),
+                    "unresolved_buffers_count": len(f_obs.get("unresolved_buffers") or []),
+                    "inspected_threads_count": len(f_obs.get("inspected_threads") or []),
+                    "unresolved_threads_count": len(f_obs.get("unresolved_threads") or []),
+                    "observed_relationships_count": len(f_obs.get("observed_relationships") or []),
+                },
+                scope={
+                    "focus_digest": f_obs.get("focus_digest"),
+                    "buffers": [b.get("expression") for b in (f_obs.get("inspected_buffers") or [])],
+                    "tids": [t.get("tid") for t in (f_obs.get("inspected_threads") or [])],
+                },
+                complete=bool(f_obs.get("complete")),
+                incomplete_reasons=[
+                    *(f"unresolved_buffer:{u.get('expression')}:{u.get('reason')}" for u in (f_obs.get("unresolved_buffers") or [])),
+                    *(f"unresolved_thread:{u.get('tid')}:{u.get('reason')}" for u in (f_obs.get("unresolved_threads") or [])),
+                ],
+                has_observation=bool(f_obs.get("inspected_buffers") or f_obs.get("inspected_threads")),
+                subject="focus_selection",
+            )
+            self.collected_evidence.append({
+                "recipe_id": "FOCUS_RUNTIME_COLLECTION",
+                "step_id": "step_focus_collection",
+                "observation_data": f_obs,
+                "evidence_record_ids": list(f_obs.get("evidence_ids") or []),
+                TYPED_EVIDENCE_KEY: te.to_dict(),
+            })
+
+            insp_n = len(f_obs.get("inspected_buffers") or []) + len(f_obs.get("inspected_threads") or [])
+            unres_n = len(f_obs.get("unresolved_buffers") or []) + len(f_obs.get("unresolved_threads") or [])
+            if self.focus_application is not None:
+                self.focus_application["executed_focused_checks"] = list(f_obs.get("executed_focused_checks") or [])
+                self.focus_application["inspected_buffers"] = list(f_obs.get("inspected_buffers") or [])
+                self.focus_application["unresolved_buffers"] = list(f_obs.get("unresolved_buffers") or [])
+                self.focus_application["inspected_threads"] = list(f_obs.get("inspected_threads") or [])
+                self.focus_application["unresolved_threads"] = list(f_obs.get("unresolved_threads") or [])
+                self.focus_application["observed_relationships"] = list(f_obs.get("observed_relationships") or [])
+                self.focus_application["evidence_ids"] = list(f_obs.get("evidence_ids") or [])
+                if insp_n > 0 and unres_n == 0:
+                    self.focus_application["status"] = "applied"
+                elif insp_n > 0 and unres_n > 0:
+                    self.focus_application["status"] = "partially_applied"
+                else:
+                    self.focus_application["status"] = "unavailable"
+
+            # Record unresolved targets as explicit limitations so partial reads never clear HEALTHY
+            if unres_n > 0 and self.target_assessment is not None:
+                for u in (f_obs.get("unresolved_buffers") or []):
+                    self.target_assessment.limitations.append(
+                        f"Focused buffer '{u.get('expression')}' could not be resolved: {u.get('reason')}"
+                    )
+                for u in (f_obs.get("unresolved_threads") or []):
+                    self.target_assessment.limitations.append(
+                        f"Focused thread TID {u.get('tid')} could not be inspected: {u.get('reason')}"
+                    )
+            self._record_timeline_event("FOCUS_COLLECTION_COMPLETED", {
+                "status": (self.focus_application or {}).get("status"),
+                "inspected_buffers": len(f_obs.get("inspected_buffers") or []),
+                "inspected_threads": len(f_obs.get("inspected_threads") or []),
+                "unresolved_count": unres_n,
+                "evidence_ids": list(f_obs.get("evidence_ids") or []),
+            })
+        except Exception as exc:  # noqa: BLE001 - isolate focus failure without cancelling remaining diagnosis
+            if self.focus_application is not None:
+                self.focus_application["status"] = "unavailable"
+                self.focus_application["error"] = f"{type(exc).__name__}: {exc}"
+            if self.target_assessment is not None:
+                self.target_assessment.limitations.append(f"Focused runtime collection failed: {type(exc).__name__}: {exc}")
+
     def _step_collect_next(self) -> Dict[str, Any]:
+        self._execute_focus_collection()
         if self.budget_tracker and not self.budget_tracker.can_continue():
             reason = self._halt_on_budget()
             return {"action": "BUDGET_EXHAUSTED", "state": self.state, "reason": reason}
@@ -4865,6 +4976,7 @@ class AdaptiveInvestigationSession:
         )
         if isinstance(data.get("focus_application"), dict):
             sess.focus_application = dict(data["focus_application"])
+            sess._focus_collected = sess.focus_application.get("status") in ("applied", "partially_applied")
         sess.state = data.get("state", STATE_CREATED)
         sess.is_paused = bool(data.get("is_paused", False))
         sess.timeline = list(data.get("timeline", []))

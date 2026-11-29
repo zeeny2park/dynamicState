@@ -360,3 +360,24 @@ test("Phase 1 preflight workflow renders all 5 stages and builds validated focus
   assert.equal(focus.buffers[0].slot_index, 9);
   assert.equal(focus.threads[0].tid, 4243);
 });
+
+
+test("Phase 1.1 resetPreflightState clears stale selections and buildFocusSelection attaches preflight_token", () => {
+  const uiState = {
+    lang: "en",
+    form: { mode: "local", target: "4242", debug_image: "/tmp/app" },
+    preflight: {
+      preflightToken: "srv-tok-123",
+      binding: { valid: true, process_identity: { pid: 4242, process_start_time: 55 }, elf_identity: { build_id: "deadbeef", arch: "x86_64" } },
+      selectedBuffers: [{ expression: "gpMem[9]", pool_expression: "*gpMem", slot_index: 9, evidence_basis: "POOL_SCAN" }],
+      selectedThreads: [],
+    },
+  };
+  const focus = UI.buildFocusSelection(uiState);
+  assert.equal(focus.preflight_token, "srv-tok-123");
+  UI.resetPreflightState(uiState);
+  assert.equal(uiState.preflight.selectedBuffers.length, 0);
+  assert.equal(uiState.preflight.preflightToken, "");
+  assert.equal(uiState.preflight.staticManifest, null);
+  assert.equal(UI.buildFocusSelection(uiState), null);
+});

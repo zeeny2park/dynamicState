@@ -2180,6 +2180,34 @@ def render_human_report(result: Dict[str, Any], report: Optional[Dict[str, Any]]
     lines = [f"# {title}", ""] + sections_markdown(comp)
     while lines and lines[-1] == "":
         lines.pop()
+    _fs = (t.get("focus_selection") if isinstance(t, dict) else None)
+    if isinstance(_fs, dict):
+        _hdr = "선택된 집중 대상" if lang == "ko" else "Selected Focus"
+        _fl = ["", f"### {_hdr}"]
+        _fl.append(
+            f"- status: `{_fs.get('status', 'pending')}` | binding: `{_fs.get('binding_verification_status', 'UNVERIFIED')}`"
+            + (f" | digest: `{str(_fs.get('focus_digest') or '')[:16]}`" if _fs.get("focus_digest") else "")
+        )
+        _sb = [str(b.get("expression") or "") for b in (_fs.get("selected_buffers") or []) if b.get("expression")]
+        _st = [str(x.get("tid")) for x in (_fs.get("selected_threads") or []) if x.get("tid") is not None]
+        if _sb:
+            _fl.append(f"- selected_buffers: {', '.join(f'`{x}`' for x in _sb[:8])}")
+        if _st:
+            _fl.append(f"- selected_tids: {', '.join(f'`{x}`' for x in _st[:8])}")
+        _pl = list(_fs.get("planned_focused_checks") or [])
+        _ex = list(_fs.get("executed_focused_checks") or [])
+        if _pl or _ex:
+            _fl.append(f"- checks: planned={len(_pl)}, executed={len(_ex)}")
+        _evs = list(_fs.get("evidence_ids") or [])
+        if _evs:
+            _fl.append(f"- evidence_ids: {', '.join(f'`{x}`' for x in _evs[:8])}")
+        _rels = list(_fs.get("observed_relationships") or [])
+        if _rels:
+            _fl.append(f"- observed_relationships: {len(_rels)}")
+        _unres = list(_fs.get("unresolved_buffers") or []) + list(_fs.get("unresolved_threads") or [])
+        if _unres:
+            _fl.append(f"- unresolved: {len(_unres)} ({'; '.join(str(u.get('reason') or u) for u in _unres[:4])})")
+        lines.extend(_fl)
     return "\n".join(lines) + "\n"
 
 
@@ -2227,21 +2255,6 @@ def diagnose_with_summary(pid: int, debug_image: Optional[str] = None, symptom: 
                    include_report=True, **kw)
     d = res.to_dict()
     summary = render_human_report(d, d.get("report"), lang=lang)
-    _fs = (d.get("target") or {}).get("focus_selection")
-    if isinstance(_fs, dict):
-        _f_status = str(_fs.get("status") or "applied")
-        _f_bufs = [str(b.get("expression") or "") for b in (_fs.get("selected_buffers") or []) if b.get("expression")]
-        _f_tids = [str(t.get("tid")) for t in (_fs.get("selected_threads") or []) if t.get("tid") is not None]
-        _f_dig = str(_fs.get("focus_digest") or "")[:12]
-        _f_parts = []
-        if _f_bufs:
-            _f_parts.append(f"buffers={', '.join(_f_bufs[:6])}")
-        if _f_tids:
-            _f_parts.append(f"tids={', '.join(_f_tids[:6])}")
-        if _f_dig:
-            _f_parts.append(f"digest={_f_dig}")
-        _hdr = "선택된 집중 대상" if lang == "ko" else "Selected Focus"
-        summary = f"{summary.rstrip()}\n\n### {_hdr}\n- status: `{_f_status}`" + (f" ({'; '.join(_f_parts)})" if _f_parts else "") + "\n"
     try:
         from .state_intelligence import build_agent_summary, classify_coverage
         _cov = classify_coverage(d, d.get("report"))

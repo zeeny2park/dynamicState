@@ -1,12 +1,18 @@
-"""Phase 1 — Static Companion ELF Preflight, Runtime Binding Validation, and Focus Selection Contract.
+"""Phase 1.1 — Static Companion ELF Preflight, Fail-Closed Runtime Identity Binding,
+Server-Issued Provenance Registry, and Focus Selection Contract.
 
 Provides:
 1. Bounded, cache-aware static companion ELF analysis reusing ``inspect_elf``, ``DwarfIndexer``,
-   ``DwarfStaticAnalysisProvider``, and ``CppStructuralDiscovery`` (never a second DWARF parser).
-2. Lightweight asynchronous ``StaticPreflightJobManager`` isolated from ``DiagnoseJobManager``.
-3. Strict runtime binding validation (Build ID + architecture + process identity) before any
-   runtime memory reads.
-4. Versioned, digest-verified ``focus_selection`` schema and pre-diagnosis revalidation.
+   ``DwarfStaticAnalysisProvider``, and ``CppStructuralDiscovery`` (never a second DWARF parser),
+   with strengthened cache identity (dev, inode, mtime_ns, size, build_id/sha256).
+2. Bounded asynchronous ``StaticPreflightJobManager`` (caps pending queue + deduplicates in-flight
+   jobs for the same ELF; isolated from ``DiagnoseJobManager``).
+3. Fail-closed runtime identity binding validation (``VERIFIED`` / ``UNVERIFIED`` / ``MISMATCHED``)
+   verifying exact module association, Build ID, architecture, ELF class, endianness, and full
+   process identity tuple across Local and Remote adapters.
+4. Versioned, digest-verified ``focus_selection`` contract rejecting ``STATIC_CANDIDATE``,
+   ``STATIC_ONLY``, raw hex addresses, invalid origins/basis, pool/slot mismatches, foreign/exited
+   TIDs, and forged client provenance via server-issued ``PreflightSessionRegistry`` tokens.
 """
 
 from __future__ import annotations
@@ -20,12 +26,41 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .debug_image import ELFInspectionError, compute_elf_sha256, inspect_elf
 
 FOCUS_SELECTION_SCHEMA_VERSION = "1.0"
 PREFLIGHT_MANIFEST_SCHEMA_VERSION = "1.0"
+
+VERIFICATION_VERIFIED = "VERIFIED"
+VERIFICATION_UNVERIFIED = "UNVERIFIED"
+VERIFICATION_MISMATCHED = "MISMATCHED"
+
+ALLOWED_SELECTION_ORIGINS = frozenset({
+    "web_ui_preflight",
+    "api",
+    "cli",
+    "mcp",
+})
+ALLOWED_BUFFER_BASES = frozenset({
+    "RUNTIME_XRAY",
+    "POOL_SCAN",
+    "RUNTIME_SYMBOL_EVAL",
+})
+ALLOWED_THREAD_BASES = frozenset({
+    "OWNER_TID",
+    "GLOBAL_WORKER_TABLE",
+    "STACK_POINTER_REFERENCE",
+    "RUNTIME_THREAD_INSPECT",
+})
+FORBIDDEN_STATIC_BASES = frozenset({
+    "STATIC_ONLY",
+    "STATIC_CANDIDATE",
+    "DWARF_GLOBAL",
+    "DWARF_TYPE",
+    "DWARF_SUBPROGRAM",
+})
 
 _RAW_HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]+$")
 _POOL_OR_BUF_KEYWORDS = ("pool", "buf", "buffer", "slot", "ring", "queue", "slab", "arena", "cache", "chunk", "mem")
@@ -43,12 +78,12 @@ _THREAD_FUNC_KEYWORDS = ("worker", "thread", "loop", "run", "dispatch", "serve",
 _WORKER_TYPE_KEYWORDS = ("worker", "thread", "context", "ctx", "session", "task", "job")
 
 _STATIC_CACHE_LOCK = threading.Lock()
-_STATIC_CACHE: "OrderedDict[Tuple[str, int, int], Dict[str, Any]]" = OrderedDict()
+_STATIC_CACHE: "OrderedDict[Tuple[str, int, int, int, int, str], Dict[str, Any]]" = OrderedDict()
 _STATIC_CACHE_MAX = 16
 
 
 class FocusSelectionError(ValueError):
-    """Raised when a focus_selection payload is malformed, stale, or mismatched."""
+    """Raised when a focus_selection payload is malformed, stale, forged, or mismatched."""
 
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -75,10 +110,123 @@ def _normalize_expr(value: Any) -> str:
     return s
 
 
+def _pool_base_token(expr: str) -> str:
+    return expr.lstrip("*&").split("->")[0].split(".")[0].split("[")[0].strip()
+
+
+class PreflightSessionRegistry:
+    """Server-side bounded registry binding preflight tokens to verified runtime observations.
+
+    Prevents a client from forging ``evidence_basis`` or ``selection_origin`` strings to fabricate
+    a runtime-confirmed selection without an actual server-side X-Ray / Pool / Owner / Thread read.
+    """
+
+    MAX_SESSIONS = 64
+    TTL_S = 1800.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sessions: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+
+    def _prune_locked(self) -> None:
+        now = time.time()
+        expired = [k for k, v in self._sessions.items() if (now - float(v.get("updated_at") or 0.0)) > self.TTL_S]
+        for k in expired:
+            self._sessions.pop(k, None)
+        while len(self._sessions) > self.MAX_SESSIONS:
+            self._sessions.popitem(last=False)
+
+    def record_observation(
+        self,
+        *,
+        token: Optional[str] = None,
+        pid: int,
+        process_identity: Dict[str, Any],
+        build_id: str,
+        expressions: Iterable[str] = (),
+        tids: Iterable[int] = (),
+    ) -> str:
+        with self._lock:
+            self._prune_locked()
+            tok = str(token or "").strip()
+            rec = self._sessions.get(tok) if tok else None
+            if rec is None or int(rec.get("pid") or 0) != int(pid) or str(rec.get("build_id") or "") != str(build_id or "").lower():
+                tok = secrets.token_urlsafe(18)
+                rec = {
+                    "token": tok,
+                    "pid": int(pid),
+                    "process_identity": dict(process_identity or {}),
+                    "build_id": str(build_id or "").lower(),
+                    "expressions": set(),
+                    "pool_bases": set(),
+                    "tids": set(),
+                    "created_at": time.time(),
+                    "updated_at": time.time(),
+                }
+            for e in expressions:
+                ne = _normalize_expr(e)
+                if ne:
+                    rec["expressions"].add(ne)
+                    base = _pool_base_token(ne)
+                    if base:
+                        rec["pool_bases"].add(base)
+            for t in tids:
+                try:
+                    ti = int(t)
+                    if ti > 0:
+                        rec["tids"].add(ti)
+                except (TypeError, ValueError):
+                    pass
+            rec["updated_at"] = time.time()
+            self._sessions[tok] = rec
+            self._sessions.move_to_end(tok)
+            self._prune_locked()
+            return tok
+
+    def verify_selection(self, focus: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+        """Verify that a focus_selection referencing a preflight_token matches server-observed runtime items."""
+        tok = str(focus.get("preflight_token") or "").strip()
+        if not tok:
+            return False, "MISSING_PREFLIGHT_TOKEN: focus_selection lacks a server-issued preflight_token"
+        with self._lock:
+            self._prune_locked()
+            rec = self._sessions.get(tok)
+            if rec is None:
+                return False, "INVALID_PREFLIGHT_TOKEN: unknown or expired server preflight_token"
+            sel_pid = (focus.get("target") or {}).get("pid")
+            if sel_pid is not None and int(sel_pid) != int(rec["pid"]):
+                return False, f"PREFLIGHT_TOKEN_PID_MISMATCH: token bound to PID {rec['pid']}, got {sel_pid}"
+            sel_bid = str((focus.get("debug_image") or {}).get("build_id") or "").strip().lower()
+            if rec["build_id"] and sel_bid and sel_bid != rec["build_id"]:
+                return False, f"PREFLIGHT_TOKEN_BUILD_ID_MISMATCH: token bound to {rec['build_id']}, got {sel_bid}"
+            for b in focus.get("buffers") or []:
+                expr = str(b.get("expression") or "").strip()
+                base = _pool_base_token(expr)
+                if expr not in rec["expressions"] and base not in rec["pool_bases"]:
+                    return (
+                        False,
+                        f"UNOBSERVED_BUFFER_SELECTION: expression '{expr}' was not observed in server preflight token",
+                    )
+            for t in focus.get("threads") or []:
+                tid = int(t.get("tid") or 0)
+                if tid not in rec["tids"]:
+                    return (
+                        False,
+                        f"UNOBSERVED_THREAD_SELECTION: TID {tid} was not observed in server preflight token",
+                    )
+            return True, None
+
+
 def normalize_and_validate_focus_selection(raw: Any) -> Dict[str, Any]:
     """Validate and normalize a versioned focus_selection object.
 
-    Raises FocusSelectionError if schema, expressions, TIDs, or digest are invalid.
+    Strictly rejects:
+    - STATIC_CANDIDATE and STATIC_ONLY buffer or thread selections
+    - Raw hex addresses as selection authority
+    - Unknown selection_origin or evidence_basis values
+    - Inconsistent target.pid vs target.process_identity.pid
+    - Inconsistent pool_expression / slot_index vs expression
+    - Tampered selection_digest
     """
     if not isinstance(raw, dict):
         raise FocusSelectionError("INVALID_FOCUS_SELECTION", "focus_selection must be a JSON object")
@@ -88,6 +236,13 @@ def normalize_and_validate_focus_selection(raw: Any) -> Dict[str, Any]:
         raise FocusSelectionError(
             "UNSUPPORTED_FOCUS_SCHEMA",
             f"Unsupported focus_selection schema_version '{schema_version}' (expected '{FOCUS_SELECTION_SCHEMA_VERSION}')",
+        )
+
+    selection_origin = str(raw.get("selection_origin") or "web_ui_preflight").strip()
+    if selection_origin not in ALLOWED_SELECTION_ORIGINS:
+        raise FocusSelectionError(
+            "INVALID_SELECTION_ORIGIN",
+            f"Unsupported selection_origin '{selection_origin}' (allowed: {sorted(ALLOWED_SELECTION_ORIGINS)})",
         )
 
     raw_target = raw.get("target")
@@ -109,8 +264,21 @@ def normalize_and_validate_focus_selection(raw: Any) -> Dict[str, Any]:
         if isinstance(target_pid, bool) or not str(target_pid).strip().isdigit() or int(str(target_pid).strip()) <= 1:
             raise FocusSelectionError("INVALID_FOCUS_SELECTION", "focus_selection.target.pid must be an integer > 1")
         target_pid = int(str(target_pid).strip())
-    elif process_identity.get("pid") is not None:
-        target_pid = int(process_identity["pid"])
+
+    pi_pid = process_identity.get("pid")
+    if pi_pid is not None:
+        if isinstance(pi_pid, bool) or not str(pi_pid).strip().isdigit() or int(str(pi_pid).strip()) <= 1:
+            raise FocusSelectionError("INVALID_FOCUS_SELECTION", "focus_selection.target.process_identity.pid must be an integer > 1")
+        pi_pid = int(str(pi_pid).strip())
+        process_identity["pid"] = pi_pid
+
+    if target_pid is not None and pi_pid is not None and target_pid != pi_pid:
+        raise FocusSelectionError(
+            "TARGET_PID_MISMATCH",
+            f"Inconsistent PID in focus_selection: target.pid={target_pid} != target.process_identity.pid={pi_pid}",
+        )
+    if target_pid is None and pi_pid is not None:
+        target_pid = pi_pid
 
     target_norm = {
         "host": str(raw_target.get("host") or "localhost").strip() or "localhost",
@@ -163,13 +331,30 @@ def normalize_and_validate_focus_selection(raw: Any) -> Dict[str, Any]:
                 raise FocusSelectionError("INVALID_SLOT_INDEX", f"buffers[{idx}].slot_index must be a non-negative integer")
             slot_index = int(str(slot_index).strip())
         pool_expr = _normalize_expr(item.get("pool_expression") or "")
+        if pool_expr:
+            if _pool_base_token(pool_expr) != _pool_base_token(expr):
+                raise FocusSelectionError(
+                    "INCONSISTENT_POOL_EXPRESSION",
+                    f"buffers[{idx}] pool_expression '{pool_expr}' does not match expression '{expr}'",
+                )
+        if slot_index is not None:
+            if f"[{slot_index}]" not in expr:
+                raise FocusSelectionError(
+                    "INCONSISTENT_SLOT_INDEX",
+                    f"buffers[{idx}] slot_index {slot_index} is inconsistent with expression '{expr}'",
+                )
         addr_ref = str(item.get("runtime_address_ref") or "").strip() or None
         origin = str(item.get("origin") or "RUNTIME_POOL_SCAN").strip()
-        basis = str(item.get("evidence_basis") or "RUNTIME_XRAY").strip()
-        if basis.upper() == "STATIC_ONLY":
+        basis = str(item.get("evidence_basis") or "RUNTIME_XRAY").strip().upper()
+        if basis in FORBIDDEN_STATIC_BASES or origin.upper() in FORBIDDEN_STATIC_BASES:
             raise FocusSelectionError(
-                "STATIC_ONLY_NOT_SELECTABLE_AS_RUNTIME",
-                f"buffers[{idx}] ('{expr}') is STATIC_ONLY and cannot be selected as a confirmed runtime instance",
+                "STATIC_CANDIDATE_NOT_ALLOWED",
+                f"buffers[{idx}] ('{expr}') has static-only basis/origin ('{basis}'/'{origin}') and cannot be selected as a confirmed runtime buffer",
+            )
+        if basis not in ALLOWED_BUFFER_BASES:
+            raise FocusSelectionError(
+                "INVALID_EVIDENCE_BASIS",
+                f"buffers[{idx}] has unsupported evidence_basis '{basis}' (allowed: {sorted(ALLOWED_BUFFER_BASES)})",
             )
         key = (expr, pool_expr, slot_index)
         if key in seen_buf_keys:
@@ -202,18 +387,24 @@ def normalize_and_validate_focus_selection(raw: Any) -> Dict[str, Any]:
         if isinstance(raw_tid, bool) or raw_tid is None or not str(raw_tid).strip().isdigit() or int(str(raw_tid).strip()) <= 0:
             raise FocusSelectionError("INVALID_THREAD_TID", f"threads[{idx}].tid must be a positive integer")
         tid = int(str(raw_tid).strip())
-        basis = str(item.get("evidence_basis") or "RUNTIME_THREAD_INSPECT").strip()
-        if basis.upper() in ("STATIC_CANDIDATE", "STATIC_ONLY"):
+        origin = str(item.get("origin") or "RUNTIME_THREAD_LIST").strip()
+        basis = str(item.get("evidence_basis") or "RUNTIME_THREAD_INSPECT").strip().upper()
+        if basis in FORBIDDEN_STATIC_BASES or origin.upper() in FORBIDDEN_STATIC_BASES:
             raise FocusSelectionError(
                 "STATIC_TID_NOT_ALLOWED",
-                f"threads[{idx}] (tid={tid}) cannot use static-only basis; a live TID must come from runtime inspection",
+                f"threads[{idx}] (tid={tid}) cannot use static-only basis/origin ('{basis}'/'{origin}')",
+            )
+        if basis not in ALLOWED_THREAD_BASES:
+            raise FocusSelectionError(
+                "INVALID_EVIDENCE_BASIS",
+                f"threads[{idx}] has unsupported evidence_basis '{basis}' (allowed: {sorted(ALLOWED_THREAD_BASES)})",
             )
         if tid in seen_tids:
             continue
         seen_tids.add(tid)
         t_entry: Dict[str, Any] = {
             "tid": tid,
-            "origin": str(item.get("origin") or "RUNTIME_THREAD_LIST").strip(),
+            "origin": origin,
             "evidence_basis": basis,
         }
         if item.get("thread_name"):
@@ -245,7 +436,9 @@ def normalize_and_validate_focus_selection(raw: Any) -> Dict[str, Any]:
 
     basis_set: List[str] = []
     for b in list(raw.get("evidence_basis") or []):
-        bs = str(b).strip()
+        bs = str(b).strip().upper()
+        if bs in FORBIDDEN_STATIC_BASES:
+            raise FocusSelectionError("STATIC_CANDIDATE_NOT_ALLOWED", f"evidence_basis cannot contain '{bs}'")
         if bs and bs not in basis_set:
             basis_set.append(bs)
     for b_item in buffers_norm:
@@ -262,9 +455,13 @@ def normalize_and_validate_focus_selection(raw: Any) -> Dict[str, Any]:
         "debug_image": debug_image_norm,
         "buffers": buffers_norm,
         "threads": threads_norm,
-        "selection_origin": str(raw.get("selection_origin") or "web_ui_preflight").strip(),
+        "selection_origin": selection_origin,
         "evidence_basis": basis_set,
     }
+    pf_tok = str(raw.get("preflight_token") or "").strip()
+    if pf_tok:
+        normalized["preflight_token"] = pf_tok
+
     expected_digest = compute_focus_digest(normalized)
     supplied_digest = str(raw.get("selection_digest") or "").strip().lower()
     if supplied_digest and supplied_digest != expected_digest:
@@ -277,8 +474,9 @@ def normalize_and_validate_focus_selection(raw: Any) -> Dict[str, Any]:
 
 
 def _read_live_process_identity(adapter: Any, pid: int) -> Dict[str, Any]:
-    """Best-effort read of live process identity through the target adapter (never mutates target)."""
+    """Read live process identity tuple via adapter (Local or Remote SSH) without mutating target."""
     ident: Dict[str, Any] = {"pid": int(pid)}
+    is_remote = bool(hasattr(adapter, "is_remote") and adapter.is_remote())
     if hasattr(adapter, "get_process_identity"):
         try:
             pi = adapter.get_process_identity(int(pid))
@@ -293,112 +491,237 @@ def _read_live_process_identity(adapter: Any, pid: int) -> Dict[str, Any]:
                         "boot_id": getattr(pi, "boot_id", None),
                         "pid": getattr(pi, "pid", int(pid)),
                         "process_start_time": getattr(pi, "process_start_time", None),
+                        "start_time": getattr(pi, "start_time", None),
+                        "exe_path": getattr(pi, "exe_path", None),
+                        "executable": getattr(pi, "executable", None),
+                        "process_name": getattr(pi, "process_name", None),
+                        "build_id": getattr(pi, "build_id", None),
+                        "exe_build_id": getattr(pi, "exe_build_id", None),
+                        "arch": getattr(pi, "arch", None),
+                        "architecture": getattr(pi, "architecture", None),
                     }
-                for k in ("host_identity", "boot_id", "pid", "process_start_time", "executable", "process_name"):
+                if d.get("process_start_time") is None and d.get("start_time") is not None:
+                    d["process_start_time"] = d["start_time"]
+                if d.get("executable") is None and d.get("exe_path") is not None:
+                    d["executable"] = d["exe_path"]
+                if d.get("build_id") is None and d.get("exe_build_id") is not None:
+                    d["build_id"] = d["exe_build_id"]
+                if d.get("architecture") is None and d.get("arch") is not None:
+                    d["architecture"] = d["arch"]
+                for k in (
+                    "host_identity", "boot_id", "pid", "process_start_time",
+                    "executable", "process_name", "build_id", "architecture",
+                    "elf_class", "endianness",
+                ):
                     if d.get(k) not in (None, ""):
                         ident[k] = d[k]
         except Exception:
             pass
+
     if "process_start_time" not in ident and hasattr(adapter, "read_target_file"):
         try:
-            stat_txt = adapter.read_target_file(f"/proc/{int(pid)}/stat")
-            if isinstance(stat_txt, str) and ")" in stat_txt:
-                fields = stat_txt.rsplit(")", 1)[1].split()
+            raw_stat = adapter.read_target_file(int(pid), f"/proc/{int(pid)}/stat", 4096)
+            if isinstance(raw_stat, bytes):
+                raw_stat = raw_stat.decode("utf-8", errors="replace")
+            if isinstance(raw_stat, str) and ")" in raw_stat:
+                fields = raw_stat.rsplit(")", 1)[1].split()
                 if len(fields) > 19 and fields[19].isdigit():
                     ident["process_start_time"] = int(fields[19])
         except Exception:
             pass
-    if "process_start_time" not in ident and not (hasattr(adapter, "is_remote") and adapter.is_remote()):
-        try:
-            from .trust_store import resolve_process_start_time
-            st_val = resolve_process_start_time(int(pid))
-            if st_val is not None:
-                ident["process_start_time"] = int(st_val)
-        except Exception:
+
+    if not is_remote:
+        if "process_start_time" not in ident:
             try:
-                with open(f"/proc/{int(pid)}/stat", "r", encoding="utf-8", errors="replace") as sf:
-                    txt = sf.read()
-                if ")" in txt:
-                    fields = txt.rsplit(")", 1)[1].split()
-                    if len(fields) > 19 and fields[19].isdigit():
-                        ident["process_start_time"] = int(fields[19])
+                from .trust_store import resolve_process_start_time
+                st_val = resolve_process_start_time(int(pid))
+                if st_val is not None:
+                    ident["process_start_time"] = int(st_val)
+            except Exception:
+                pass
+        if "boot_id" not in ident:
+            try:
+                from .trust_store import resolve_current_boot_id
+                ident["boot_id"] = resolve_current_boot_id()
+            except Exception:
+                pass
+        if "host_identity" not in ident:
+            try:
+                from .trust_store import resolve_machine_id
+                ident["host_identity"] = resolve_machine_id()
+            except Exception:
+                pass
+        if "process_name" not in ident:
+            try:
+                with open(f"/proc/{int(pid)}/comm", "r", encoding="utf-8", errors="replace") as cf:
+                    cm = cf.read().strip()
+                if cm:
+                    ident["process_name"] = cm
             except OSError:
                 pass
-    if "process_name" not in ident and hasattr(adapter, "read_target_file"):
-        try:
-            comm = adapter.read_target_file(f"/proc/{int(pid)}/comm")
-            if isinstance(comm, str) and comm.strip():
-                ident["process_name"] = comm.strip()
-        except Exception:
-            pass
-    if "executable" not in ident and hasattr(adapter, "is_remote") and not adapter.is_remote():
-        try:
-            ident["executable"] = os.path.realpath(f"/proc/{int(pid)}/exe")
-        except OSError:
-            pass
+        if "executable" not in ident:
+            try:
+                ident["executable"] = os.path.realpath(f"/proc/{int(pid)}/exe")
+            except OSError:
+                pass
+    else:
+        if "host_identity" not in ident and hasattr(adapter, "target_host"):
+            try:
+                ident["host_identity"] = str(adapter.target_host())
+            except Exception:
+                pass
+
     return ident
 
 
-def _extract_target_executable_build_id(adapter: Any, pid: int, companion_elf: Optional[str] = None) -> Tuple[Optional[str], Optional[str], Dict[str, str], Optional[int]]:
-    """Inspect target executable/module Build IDs and load bias without using unverified static addresses."""
-    exe_build_id: Optional[str] = None
-    exe_arch: Optional[str] = None
-    module_build_ids: Dict[str, str] = {}
-    load_bias: Optional[int] = None
+def list_live_process_tids(adapter: Any, pid: int) -> Tuple[Optional[Set[int]], Optional[str]]:
+    """Return the set of live TIDs belonging to ``pid`` through the target adapter."""
+    tids: Set[int] = set()
+    if hasattr(adapter, "get_threads"):
+        try:
+            rows = adapter.get_threads(int(pid)) or []
+            for r in rows:
+                t = r.get("tid") if isinstance(r, dict) else getattr(r, "tid", None)
+                if t is not None and str(t).isdigit():
+                    tids.add(int(t))
+            if tids:
+                return tids, None
+        except Exception:
+            pass
+    if hasattr(adapter, "read_thread_samples"):
+        try:
+            samples = adapter.read_thread_samples(int(pid)) or []
+            for s in samples:
+                t = s.get("tid") if isinstance(s, dict) else getattr(s, "tid", None)
+                if t is not None and str(t).isdigit():
+                    tids.add(int(t))
+            if tids:
+                return tids, None
+        except Exception:
+            pass
     is_remote = bool(hasattr(adapter, "is_remote") and adapter.is_remote())
+    if not is_remote:
+        task_dir = f"/proc/{int(pid)}/task"
+        if os.path.isdir(task_dir):
+            try:
+                for ent in os.listdir(task_dir):
+                    if ent.isdigit():
+                        tids.add(int(ent))
+                return tids, None
+            except OSError as exc:
+                return None, f"Cannot enumerate {task_dir}: {exc}"
+        return None, f"Process task directory missing: {task_dir}"
+    return None, "Unable to enumerate live TIDs on remote target"
+
+
+def validate_live_tids(adapter: Any, pid: int, tids: Iterable[int]) -> Tuple[List[int], List[int], Optional[str]]:
+    """Validate that every requested TID belongs to live process ``pid``."""
+    requested = [int(t) for t in tids]
+    if not requested:
+        return [], [], None
+    live_set, err = list_live_process_tids(adapter, pid)
+    if live_set is None:
+        return [], requested, err or "Live TID enumeration unavailable"
+    valid = [t for t in requested if t in live_set]
+    invalid = [t for t in requested if t not in live_set]
+    return valid, invalid, None
+
+
+def _is_shared_library_name(path: str) -> bool:
+    base = os.path.basename(path or "")
+    return ".so" in base
+
+
+def _extract_target_binary_metadata(
+    adapter: Any,
+    pid: int,
+    companion_elf: str,
+    proc_identity: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Inspect target executable and exact matching loaded module metadata (Build ID, arch, class, endianness, load_bias)."""
+    is_remote = bool(hasattr(adapter, "is_remote") and adapter.is_remote())
+    exe_build_id: Optional[str] = (str(proc_identity.get("build_id") or "").strip().lower() or None)
+    exe_arch: Optional[str] = (str(proc_identity.get("architecture") or "").strip() or None)
+    exe_class: Optional[str] = (str(proc_identity.get("elf_class") or "").strip() or None)
+    exe_endian: Optional[str] = (str(proc_identity.get("endianness") or "").strip() or None)
+    exe_path_real: str = str(proc_identity.get("executable") or "")
+    module_build_ids: Dict[str, str] = {}
+    matched_module_path: str = ""
+    matched_module_bid: Optional[str] = None
+    load_bias: Optional[int] = None
+    companion_is_shlib = _is_shared_library_name(companion_elf)
+    companion_base = os.path.basename(companion_elf)
 
     if not is_remote:
-        exe_path = f"/proc/{int(pid)}/exe"
-        if os.path.exists(exe_path):
+        exe_link = f"/proc/{int(pid)}/exe"
+        if os.path.exists(exe_link):
             try:
-                t_ident = inspect_elf(exe_path)
-                exe_build_id = (t_ident.build_id or "").strip().lower() or None
-                exe_arch = getattr(t_ident, 'architecture', '') or None
-                real_exe = os.path.realpath(exe_path)
+                t_ident = inspect_elf(exe_link)
+                exe_build_id = (t_ident.build_id or "").strip().lower() or exe_build_id
+                exe_arch = getattr(t_ident, "architecture", "") or exe_arch
+                exe_class = getattr(t_ident, "elf_class", "") or exe_class
+                exe_endian = getattr(t_ident, "endianness", "") or exe_endian
+                exe_path_real = os.path.realpath(exe_link)
                 if exe_build_id:
-                    module_build_ids[real_exe] = exe_build_id
+                    module_build_ids[exe_path_real] = exe_build_id
             except Exception:
                 pass
     else:
-        # Remote target: check cached/remote identity metadata if exposed by adapter
         if hasattr(adapter, "get_target_binary_identity"):
             try:
                 t_ident = adapter.get_target_binary_identity(int(pid))
                 if t_ident is not None:
-                    exe_build_id = (getattr(t_ident, "build_id", None) or "").strip().lower() or None
-                    exe_arch = getattr(t_ident, "arch", None) or None
+                    exe_build_id = (getattr(t_ident, "build_id", None) or "").strip().lower() or exe_build_id
+                    exe_arch = getattr(t_ident, "architecture", None) or getattr(t_ident, "arch", None) or exe_arch
+                    exe_class = getattr(t_ident, "elf_class", None) or exe_class
+                    exe_endian = getattr(t_ident, "endianness", None) or exe_endian
             except Exception:
                 pass
 
-    # Parse maps for load_bias and loaded modules
     if hasattr(adapter, "get_proc_maps"):
         try:
             maps = adapter.get_proc_maps(int(pid)) or []
-            exe_real = ""
-            if not is_remote:
-                try:
-                    exe_real = os.path.realpath(f"/proc/{int(pid)}/exe")
-                except OSError:
-                    exe_real = ""
+            seen_mods: Set[str] = set()
             for m in maps:
                 m_path = getattr(m, "pathname", None) or (m.get("pathname") if isinstance(m, dict) else None) or ""
                 m_start = getattr(m, "start", None) if not isinstance(m, dict) else m.get("start")
                 m_off = getattr(m, "offset", 0) if not isinstance(m, dict) else m.get("offset", 0)
                 if not m_path or m_path.startswith("["):
                     continue
-                if load_bias is None and exe_real and os.path.realpath(m_path) == exe_real and m_start is not None:
+                if load_bias is None and exe_path_real and (m_path == exe_path_real or (not is_remote and os.path.realpath(m_path) == exe_path_real)) and m_start is not None:
                     load_bias = int(m_start) - int(m_off or 0)
-                if not is_remote and os.path.isfile(m_path) and m_path not in module_build_ids and len(module_build_ids) < 16:
-                    if companion_elf and os.path.basename(m_path) == os.path.basename(companion_elf):
+                if m_path in seen_mods:
+                    continue
+                seen_mods.add(m_path)
+                # Exact shared-library module association check
+                if companion_is_shlib and os.path.basename(m_path) == companion_base:
+                    if not is_remote and os.path.isfile(m_path):
                         try:
                             mi = inspect_elf(m_path)
-                            if mi.build_id:
-                                module_build_ids[m_path] = mi.build_id.strip().lower()
+                            mbid = (mi.build_id or "").strip().lower()
+                            if mbid:
+                                module_build_ids[m_path] = mbid
+                                matched_module_path = m_path
+                                matched_module_bid = mbid
                         except Exception:
                             pass
+                    elif is_remote:
+                        matched_module_path = m_path
         except Exception:
             pass
-    return exe_build_id, exe_arch, module_build_ids, load_bias
+
+    return {
+        "exe_build_id": exe_build_id,
+        "exe_arch": exe_arch,
+        "exe_class": exe_class,
+        "exe_endian": exe_endian,
+        "exe_path": exe_path_real,
+        "companion_is_shlib": companion_is_shlib,
+        "matched_module_path": matched_module_path,
+        "matched_module_bid": matched_module_bid,
+        "module_build_ids": module_build_ids,
+        "load_bias": load_bias,
+    }
 
 
 def validate_companion_elf_binding(
@@ -406,15 +729,21 @@ def validate_companion_elf_binding(
     pid: int,
     companion_elf: str,
 ) -> Dict[str, Any]:
-    """Strictly verify companion ELF against the live target process before runtime reads.
+    """Fail-closed verification of companion ELF against the live target process.
 
-    Never accepts architecture-only compatibility as proof of memory-layout compatibility when
-    Build IDs disagree.
+    Returns explicit ``verification_status`` in {``VERIFIED``, ``UNVERIFIED``, ``MISMATCHED``}
+    with machine-readable ``reasons``:
+    - Exact module association (main executable OR exact matching loaded shared library).
+    - Architecture, ELF class, and endianness compatibility.
+    - GNU Build ID strict equality (architecture-only match is NEVER sufficient).
+    - Full process identity availability (``process_start_time`` must be present for ``VERIFIED``).
     """
     if not companion_elf or not os.path.isfile(companion_elf):
         return {
             "valid": False,
+            "verification_status": VERIFICATION_UNVERIFIED,
             "error_code": "MISSING_COMPANION_ELF",
+            "reasons": ["MISSING_COMPANION_ELF"],
             "error": f"Companion ELF not found on host: {companion_elf}",
         }
     try:
@@ -422,91 +751,166 @@ def validate_companion_elf_binding(
     except (ELFInspectionError, OSError, ValueError) as exc:
         return {
             "valid": False,
+            "verification_status": VERIFICATION_MISMATCHED,
             "error_code": "MALFORMED_ELF",
+            "reasons": ["MALFORMED_ELF"],
             "error": f"Failed to inspect companion ELF: {exc}",
         }
 
-    # Verify target process liveness
     if hasattr(adapter, "check_liveness"):
         try:
             if not adapter.check_liveness(int(pid)):
                 return {
                     "valid": False,
+                    "verification_status": VERIFICATION_UNVERIFIED,
                     "error_code": "TARGET_NOT_FOUND",
+                    "reasons": ["TARGET_NOT_FOUND"],
                     "error": f"Target PID {pid} is not running or not accessible",
                 }
         except Exception as exc:
             return {
                 "valid": False,
+                "verification_status": VERIFICATION_UNVERIFIED,
                 "error_code": "TARGET_UNREADABLE",
+                "reasons": ["TARGET_UNREADABLE"],
                 "error": f"Cannot verify liveness of PID {pid}: {exc}",
             }
 
     proc_identity = _read_live_process_identity(adapter, int(pid))
-    exe_bid, exe_arch, module_bids, load_bias = _extract_target_executable_build_id(adapter, int(pid), companion_elf)
+    meta = _extract_target_binary_metadata(adapter, int(pid), companion_elf, proc_identity)
 
     elf_bid = (elf_ident.build_id or "").strip().lower()
-    elf_arch = (getattr(elf_ident, 'architecture', '') or "").strip()
+    elf_arch = (getattr(elf_ident, "architecture", "") or "").strip()
+    elf_class = (getattr(elf_ident, "elf_class", "") or "").strip()
+    elf_endian = (getattr(elf_ident, "endianness", "") or "").strip()
 
-    if exe_arch and elf_arch and exe_arch.lower() != elf_arch.lower():
+    elf_summary = {
+        "companion_elf": companion_elf,
+        "arch": elf_arch,
+        "elf_class": elf_class,
+        "endianness": elf_endian,
+        "abi": getattr(elf_ident, "os_abi", None) or "SYSV",
+        "build_id": elf_bid,
+        "has_dwarf": bool(getattr(elf_ident, "has_debug_info", False)),
+        "is_stripped": bool(elf_ident.is_stripped),
+    }
+
+    # 1. Check architecture, ELF class, endianness
+    if meta["exe_arch"] and elf_arch and meta["exe_arch"].lower() != elf_arch.lower():
         return {
             "valid": False,
+            "verification_status": VERIFICATION_MISMATCHED,
             "error_code": "ARCHITECTURE_MISMATCH",
-            "error": f"Architecture mismatch: companion ELF is '{elf_arch}', target process is '{exe_arch}'",
+            "reasons": ["ARCHITECTURE_MISMATCH"],
+            "error": f"Architecture mismatch: companion ELF is '{elf_arch}', target process is '{meta['exe_arch']}'",
             "process_identity": proc_identity,
-            "elf_identity": {
-                "arch": elf_arch,
-                "build_id": elf_bid,
-                "has_dwarf": bool(getattr(elf_ident, 'has_debug_info', False)),
-                "is_stripped": bool(elf_ident.is_stripped),
-            },
+            "elf_identity": elf_summary,
+        }
+    if meta["exe_class"] and elf_class and meta["exe_class"].lower() != elf_class.lower():
+        return {
+            "valid": False,
+            "verification_status": VERIFICATION_MISMATCHED,
+            "error_code": "ELF_CLASS_MISMATCH",
+            "reasons": ["ELF_CLASS_MISMATCH"],
+            "error": f"ELF class mismatch: companion ELF is '{elf_class}', target is '{meta['exe_class']}'",
+            "process_identity": proc_identity,
+            "elf_identity": elf_summary,
+        }
+    if meta["exe_endian"] and elf_endian and meta["exe_endian"].lower() != elf_endian.lower():
+        return {
+            "valid": False,
+            "verification_status": VERIFICATION_MISMATCHED,
+            "error_code": "ENDIANNESS_MISMATCH",
+            "reasons": ["ENDIANNESS_MISMATCH"],
+            "error": f"Endianness mismatch: companion ELF is '{elf_endian}', target is '{meta['exe_endian']}'",
+            "process_identity": proc_identity,
+            "elf_identity": elf_summary,
         }
 
-    matched_module = proc_identity.get("executable") or ""
-    if exe_bid:
-        if not elf_bid:
+    # 2. Exact module association and GNU Build ID verification (fail-closed)
+    expected_bid: Optional[str] = None
+    matched_module: str = ""
+    if meta["companion_is_shlib"]:
+        if not meta["matched_module_path"]:
             return {
                 "valid": False,
-                "error_code": "BUILD_ID_MISMATCH",
-                "error": (
-                    f"Target executable has GNU Build ID '{exe_bid}', but companion ELF has no Build ID; "
-                    "architecture-only compatibility is insufficient for memory layout binding"
-                ),
+                "verification_status": VERIFICATION_MISMATCHED,
+                "error_code": "MODULE_NOT_LOADED",
+                "reasons": ["MODULE_NOT_LOADED"],
+                "error": f"Shared-library companion '{os.path.basename(companion_elf)}' is not loaded in PID {pid}",
                 "process_identity": proc_identity,
+                "elf_identity": elf_summary,
             }
-        if elf_bid != exe_bid and elf_bid not in set(module_bids.values()):
-            return {
-                "valid": False,
-                "error_code": "BUILD_ID_MISMATCH",
-                "error": (
-                    f"GNU Build ID mismatch: companion ELF '{elf_bid}' does not match target '{exe_bid}'. "
-                    "Architecture-only match is rejected."
-                ),
-                "process_identity": proc_identity,
-                "elf_identity": {"arch": elf_arch, "build_id": elf_bid},
-                "target_build_id": exe_bid,
-            }
-        for mp, mbid in module_bids.items():
-            if mbid == elf_bid:
-                matched_module = mp
-                break
+        matched_module = meta["matched_module_path"]
+        expected_bid = meta["matched_module_bid"]
+    else:
+        matched_module = meta["exe_path"]
+        expected_bid = meta["exe_build_id"]
+
+    if not expected_bid:
+        return {
+            "valid": False,
+            "verification_status": VERIFICATION_UNVERIFIED,
+            "error_code": "TARGET_BUILD_ID_UNAVAILABLE",
+            "reasons": ["TARGET_BUILD_ID_UNAVAILABLE"],
+            "error": (
+                f"Cannot verify target GNU Build ID for PID {pid} ({matched_module or 'executable'}); "
+                "refusing to treat unverified binary layout as VERIFIED"
+            ),
+            "process_identity": proc_identity,
+            "elf_identity": elf_summary,
+        }
+    if not elf_bid:
+        return {
+            "valid": False,
+            "verification_status": VERIFICATION_UNVERIFIED,
+            "error_code": "COMPANION_BUILD_ID_MISSING",
+            "reasons": ["COMPANION_BUILD_ID_MISSING"],
+            "error": (
+                f"Target has GNU Build ID '{expected_bid}', but companion ELF has no GNU Build ID; "
+                "architecture-only compatibility is insufficient"
+            ),
+            "process_identity": proc_identity,
+            "elf_identity": elf_summary,
+            "target_build_id": expected_bid,
+        }
+    if elf_bid != expected_bid:
+        return {
+            "valid": False,
+            "verification_status": VERIFICATION_MISMATCHED,
+            "error_code": "BUILD_ID_MISMATCH",
+            "reasons": ["BUILD_ID_MISMATCH"],
+            "error": (
+                f"GNU Build ID mismatch: companion ELF '{elf_bid}' does not match target '{expected_bid}' "
+                f"for module '{matched_module or 'executable'}'. Architecture-only match is rejected."
+            ),
+            "process_identity": proc_identity,
+            "elf_identity": elf_summary,
+            "target_build_id": expected_bid,
+        }
+
+    # 3. Require process_start_time to prevent PID reuse race
+    if proc_identity.get("process_start_time") is None:
+        return {
+            "valid": False,
+            "verification_status": VERIFICATION_UNVERIFIED,
+            "error_code": "PROCESS_START_TIME_UNAVAILABLE",
+            "reasons": ["PROCESS_START_TIME_UNAVAILABLE"],
+            "error": f"Process start time unavailable for PID {pid}; cannot bind against PID reuse",
+            "process_identity": proc_identity,
+            "elf_identity": elf_summary,
+            "target_build_id": expected_bid,
+        }
 
     return {
         "valid": True,
+        "verification_status": VERIFICATION_VERIFIED,
+        "reasons": ["BUILD_ID_EXACT_MATCH", "ARCH_MATCH", "PROCESS_IDENTITY_BOUND"],
         "process_identity": proc_identity,
-        "elf_identity": {
-            "companion_elf": companion_elf,
-            "arch": elf_arch,
-            "elf_class": elf_ident.elf_class,
-            "endianness": elf_ident.endianness,
-            "abi": getattr(elf_ident, "os_abi", None) or "SYSV",
-            "build_id": elf_bid,
-            "has_dwarf": bool(getattr(elf_ident, 'has_debug_info', False)),
-            "is_stripped": bool(elf_ident.is_stripped),
-        },
+        "elf_identity": elf_summary,
         "matched_module": matched_module,
-        "module_build_ids": module_bids,
-        "load_bias": load_bias,
+        "module_build_ids": meta["module_build_ids"],
+        "load_bias": meta["load_bias"],
     }
 
 
@@ -516,38 +920,88 @@ def revalidate_focus_selection_against_target(
     adapter: Any,
     pid: int,
     debug_image: Optional[str] = None,
+    preflight_registry: Optional[PreflightSessionRegistry] = None,
 ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
-    """Revalidate a focus_selection immediately before diagnosis.
+    """Fail-closed revalidation of a focus_selection immediately before diagnosis.
 
-    Returns (ok, error_message, normalized_focus_or_details).
-    Rejects stale PID reuse, process identity mismatch, Build ID mismatch, or invalid expressions.
+    Checks:
+    1. Schema, static-basis rejection, pool/slot consistency, PID consistency, digest integrity.
+    2. Optional server-issued ``PreflightSessionRegistry`` provenance binding.
+    3. Live target companion ELF binding (Build ID, module association, arch, process_start_time).
+    4. Live process_identity continuity (PID, start_time, boot_id, host_identity).
+    5. Live TID membership in ``pid`` (rejects exited or foreign TIDs).
     """
     try:
         focus = normalize_and_validate_focus_selection(raw_focus)
     except FocusSelectionError as exc:
-        return False, f"{exc.code}: {exc.message}", {"error_code": exc.code, "error": exc.message}
+        return False, f"{exc.code}: {exc.message}", {
+            "verification_status": VERIFICATION_MISMATCHED,
+            "error_code": exc.code,
+            "error": exc.message,
+        }
+
+    if preflight_registry is not None and focus.get("preflight_token"):
+        tok_ok, tok_err = preflight_registry.verify_selection(focus)
+        if not tok_ok:
+            return False, str(tok_err), {
+                "verification_status": VERIFICATION_MISMATCHED,
+                "error_code": "FORGED_OR_STALE_PREFLIGHT_PROVENANCE",
+                "focus_digest": focus["selection_digest"],
+            }
 
     sel_pid = focus["target"].get("pid")
     if sel_pid is not None and int(sel_pid) != int(pid):
         return (
             False,
             f"STALE_FOCUS_PID: focus_selection targets PID {sel_pid}, but diagnosis requested PID {pid}",
-            {"error_code": "STALE_FOCUS_PID", "focus_digest": focus["selection_digest"]},
+            {
+                "verification_status": VERIFICATION_MISMATCHED,
+                "error_code": "STALE_FOCUS_PID",
+                "focus_digest": focus["selection_digest"],
+            },
         )
 
+    eff_elf = debug_image or focus["debug_image"].get("companion_elf") or ""
+    binding = validate_companion_elf_binding(adapter, int(pid), eff_elf)
+    if not binding.get("valid") or binding.get("verification_status") != VERIFICATION_VERIFIED:
+        return (
+            False,
+            f"{binding.get('error_code', 'BINDING_UNVERIFIED')}: {binding.get('error', 'Target binding not VERIFIED')}",
+            {
+                "verification_status": binding.get("verification_status", VERIFICATION_UNVERIFIED),
+                "error_code": binding.get("error_code", "BINDING_UNVERIFIED"),
+                "reasons": binding.get("reasons") or [],
+                "focus_digest": focus["selection_digest"],
+            },
+        )
+
+    sel_bid = (focus["debug_image"].get("build_id") or "").strip().lower()
+    live_bid = (binding.get("elf_identity") or {}).get("build_id") or ""
+    if sel_bid and live_bid and sel_bid != live_bid:
+        return (
+            False,
+            f"STALE_BUILD_ID: focus_selection Build ID '{sel_bid}' does not match live target Build ID '{live_bid}'",
+            {
+                "verification_status": VERIFICATION_MISMATCHED,
+                "error_code": "STALE_BUILD_ID",
+                "focus_digest": focus["selection_digest"],
+            },
+        )
+
+    live_pi = binding.get("process_identity") or {}
     sel_pi = focus["target"].get("process_identity") or {}
     if sel_pi:
-        live_pi = _read_live_process_identity(adapter, int(pid))
         sel_start = sel_pi.get("process_start_time")
         live_start = live_pi.get("process_start_time")
         if sel_start is not None and live_start is not None and int(sel_start) != int(live_start):
             return (
                 False,
-                (
-                    f"STALE_PROCESS_IDENTITY: PID {pid} start_time changed "
-                    f"({sel_start} -> {live_start}); rejecting stale focus selection"
-                ),
-                {"error_code": "STALE_PROCESS_IDENTITY", "focus_digest": focus["selection_digest"]},
+                f"STALE_PROCESS_IDENTITY: PID {pid} start_time changed ({sel_start} -> {live_start}); rejecting stale focus selection",
+                {
+                    "verification_status": VERIFICATION_MISMATCHED,
+                    "error_code": "STALE_PROCESS_IDENTITY",
+                    "focus_digest": focus["selection_digest"],
+                },
             )
         sel_boot = sel_pi.get("boot_id")
         live_boot = live_pi.get("boot_id")
@@ -555,29 +1009,60 @@ def revalidate_focus_selection_against_target(
             return (
                 False,
                 f"STALE_PROCESS_IDENTITY: boot_id mismatch ({sel_boot} != {live_boot})",
-                {"error_code": "STALE_PROCESS_IDENTITY", "focus_digest": focus["selection_digest"]},
+                {
+                    "verification_status": VERIFICATION_MISMATCHED,
+                    "error_code": "STALE_PROCESS_IDENTITY",
+                    "focus_digest": focus["selection_digest"],
+                },
             )
-
-    sel_bid = (focus["debug_image"].get("build_id") or "").strip().lower()
-    eff_elf = debug_image or focus["debug_image"].get("companion_elf") or None
-    if sel_bid and eff_elf and os.path.isfile(eff_elf):
-        try:
-            cur_elf = inspect_elf(eff_elf)
-            cur_bid = (cur_elf.build_id or "").strip().lower()
-            if cur_bid and cur_bid != sel_bid:
-                return (
-                    False,
-                    f"STALE_BUILD_ID: focus_selection Build ID '{sel_bid}' does not match companion ELF '{cur_bid}'",
-                    {"error_code": "STALE_BUILD_ID", "focus_digest": focus["selection_digest"]},
-                )
-        except Exception as exc:
+        sel_host = sel_pi.get("host_identity")
+        live_host = live_pi.get("host_identity")
+        if sel_host and live_host and str(sel_host) != str(live_host):
             return (
                 False,
-                f"MALFORMED_ELF: failed to revalidate companion ELF: {exc}",
-                {"error_code": "MALFORMED_ELF", "focus_digest": focus["selection_digest"]},
+                f"STALE_PROCESS_IDENTITY: host_identity mismatch ({sel_host} != {live_host})",
+                {
+                    "verification_status": VERIFICATION_MISMATCHED,
+                    "error_code": "STALE_PROCESS_IDENTITY",
+                    "focus_digest": focus["selection_digest"],
+                },
             )
 
-    return True, None, focus
+    # Validate selected TIDs still belong to the live target process
+    sel_tids = [int(t["tid"]) for t in (focus.get("threads") or [])]
+    if sel_tids:
+        _valid_tids, invalid_tids, tid_err = validate_live_tids(adapter, int(pid), sel_tids)
+        if tid_err:
+            return (
+                False,
+                f"THREAD_VALIDATION_UNAVAILABLE: {tid_err}",
+                {
+                    "verification_status": VERIFICATION_UNVERIFIED,
+                    "error_code": "THREAD_VALIDATION_UNAVAILABLE",
+                    "focus_digest": focus["selection_digest"],
+                },
+            )
+        if invalid_tids:
+            return (
+                False,
+                f"STALE_OR_FOREIGN_TID: selected TID(s) {invalid_tids} do not belong to live PID {pid}",
+                {
+                    "verification_status": VERIFICATION_MISMATCHED,
+                    "error_code": "STALE_OR_FOREIGN_TID",
+                    "invalid_tids": invalid_tids,
+                    "focus_digest": focus["selection_digest"],
+                },
+            )
+
+    focus_with_binding = dict(focus)
+    focus_with_binding["_binding_verification"] = {
+        "verification_status": VERIFICATION_VERIFIED,
+        "reasons": binding.get("reasons") or [],
+        "matched_module": binding.get("matched_module") or "",
+        "build_id": live_bid,
+        "process_identity": live_pi,
+    }
+    return True, None, focus_with_binding
 
 
 def _classify_struct_fields(members: List[Dict[str, Any]]) -> Dict[str, List[str]]:
@@ -616,9 +1101,8 @@ def analyze_companion_elf_static(
 ) -> Dict[str, Any]:
     """Perform bounded, cache-aware static analysis of a non-stripped companion ELF.
 
-    Reuses ``inspect_elf``, ``DwarfIndexer``, ``DwarfStaticAnalysisProvider``, and
-    ``CppStructuralDiscovery`` without building a second DWARF parser.
-    All static-only findings are explicitly labeled ``STATIC_CANDIDATE`` / ``STATIC_ONLY``.
+    Cache identity includes (realpath, st_dev, st_ino, st_mtime_ns, st_size, build_id/sha256)
+    so replaced binaries never reuse stale manifests.
     """
     if not companion_elf or not isinstance(companion_elf, str) or not os.path.isfile(companion_elf):
         return {
@@ -635,13 +1119,6 @@ def analyze_companion_elf_static(
             "error": {"code": "ELF_STAT_ERROR", "message": str(exc)},
         }
 
-    cache_key = (real_path, st.st_mtime_ns, st.st_size)
-    with _STATIC_CACHE_LOCK:
-        cached = _STATIC_CACHE.get(cache_key)
-        if cached is not None:
-            _STATIC_CACHE.move_to_end(cache_key)
-            return dict(cached)
-
     t0 = time.monotonic()
     try:
         elf_ident = inspect_elf(real_path)
@@ -652,8 +1129,16 @@ def analyze_companion_elf_static(
         }
 
     sha256 = compute_elf_sha256(real_path) or ""
+    bid_key = (elf_ident.build_id or "").strip().lower() or sha256[:16]
+    cache_key = (real_path, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, bid_key)
+    with _STATIC_CACHE_LOCK:
+        cached = _STATIC_CACHE.get(cache_key)
+        if cached is not None:
+            _STATIC_CACHE.move_to_end(cache_key)
+            return dict(cached)
+
     warnings: List[str] = []
-    dwarf_available = bool(getattr(elf_ident, 'has_debug_info', False))
+    dwarf_available = bool(getattr(elf_ident, "has_debug_info", False))
     if not dwarf_available:
         warnings.append("DWARF debug information is missing or stripped; only ELF metadata/symtab candidates are available.")
 
@@ -669,7 +1154,6 @@ def analyze_companion_elf_static(
             warnings.append(f"DWARF indexing incomplete: {type(exc).__name__}: {exc}")
             dwarf_idx = None
 
-    # Also consult DwarfStaticAnalysisProvider for subprogram/function metadata where available
     static_provider = None
     if dwarf_available:
         try:
@@ -692,14 +1176,12 @@ def analyze_companion_elf_static(
 
     if dwarf_idx is not None:
         disc = CppStructuralDiscovery()
-        # 1. Struct / class / type definitions (types_by_name maps name -> List[DwarfType])
         seen_types = set()
         for tname_key, dt_list in list(getattr(dwarf_idx, "types_by_name", {}).items()):
             if len(types_list) >= max_types:
                 break
             if not dt_list:
                 continue
-            # Prefer the definition with members/non-zero size
             dt = max(dt_list, key=lambda x: (len(getattr(x, "members", []) or []), int(getattr(x, "byte_size", 0) or 0)))
             tname = str(getattr(dt, "name", "") or tname_key or "").strip()
             if not tname or tname in seen_types:
@@ -735,7 +1217,6 @@ def analyze_companion_elf_static(
             types_list.append(t_rec)
             types_by_name[tname] = t_rec
 
-            # Classify type-level buffer/pool candidates
             low_name = tname.lower()
             field_cls = _classify_struct_fields(members_out)
             is_pool_like = any(k in low_name for k in _POOL_OR_BUF_KEYWORDS) or (
@@ -754,7 +1235,6 @@ def analyze_companion_elf_static(
                     "confidence": "HIGH" if (field_cls["pointer_fields"] and (field_cls["count_fields"] or field_cls["status_fields"])) else "MEDIUM",
                 })
 
-            # Discover capacity/length/ownership relationships via CppStructuralDiscovery
             if len(members_out) >= 2 and len(relationships) < 128:
                 try:
                     for m_a in members_out:
@@ -788,7 +1268,6 @@ def analyze_companion_elf_static(
                         "confidence": "HIGH",
                     })
 
-            # Worker-context type candidates
             if any(k in low_name for k in _WORKER_TYPE_KEYWORDS) and members_out:
                 thread_entry_candidates.append({
                     "name": tname,
@@ -802,7 +1281,6 @@ def analyze_companion_elf_static(
                     "confidence": "MEDIUM",
                 })
 
-        # 2. Global/static variables and object roots
         raw_vars = list(getattr(dwarf_idx, "global_variables", []) or []) + list(getattr(dwarf_idx, "static_variables", []) or [])
         if not raw_vars:
             for vlist in getattr(dwarf_idx, "variables_by_name", {}).values():
@@ -847,7 +1325,6 @@ def analyze_companion_elf_static(
             }
             global_roots.append(g_rec)
 
-            # Check if global is a buffer/pool/array root candidate
             base_tname = vtype.replace("*", "").replace("const", "").split("[")[0].strip()
             low_v = f"{vname} {vtype}".lower()
             if arr_len is None:
@@ -890,7 +1367,6 @@ def analyze_companion_elf_static(
                     "confidence": "HIGH" if arr_len is not None else "MEDIUM",
                 })
 
-        # 4. Functions: allocator/buffer ops and thread entry candidates
         raw_subprogs = list(getattr(dwarf_idx, "subprograms", []) or [])
         if not raw_subprogs and hasattr(dwarf_idx, "subprograms_by_name"):
             raw_subprogs = list(getattr(dwarf_idx, "subprograms_by_name", {}).values())
@@ -943,7 +1419,7 @@ def analyze_companion_elf_static(
         "companion_elf": real_path,
         "elapsed_ms": elapsed_ms,
         "elf_identity": {
-            "arch": getattr(elf_ident, 'architecture', ''),
+            "arch": getattr(elf_ident, "architecture", ""),
             "elf_class": elf_ident.elf_class,
             "endianness": elf_ident.endianness,
             "abi": getattr(elf_ident, "os_abi", None) or "SYSV",
@@ -952,6 +1428,7 @@ def analyze_companion_elf_static(
             "is_stripped": bool(elf_ident.is_stripped),
             "has_dwarf": dwarf_available,
             "file_size": st.st_size,
+            "inode": st.st_ino,
             "sha256": sha256,
         },
         "dwarf": {
@@ -982,18 +1459,29 @@ def analyze_companion_elf_static(
 
 
 class StaticPreflightJobManager:
-    """Lightweight asynchronous job manager for static companion ELF preflight analysis.
+    """Bounded asynchronous job manager for static companion ELF preflight analysis.
 
-    Intentionally separate from ``DiagnoseJobManager`` so static ELF indexing never overloads
-    diagnosis job semantics or blocks HTTP worker threads on large binaries.
+    Caps both stored jobs (``MAX_JOBS``) and active/pending worker queue depth (``MAX_PENDING_JOBS``),
+    and deduplicates in-flight submissions for the same file identity.
     """
 
     MAX_JOBS = 32
+    MAX_PENDING_JOBS = 8
 
     def __init__(self, max_workers: int = 2):
         self._lock = threading.Lock()
         self._jobs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._inflight_by_key: Dict[Tuple[str, int, int, int], str] = {}
+        self._active_count = 0
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ds-preflight")
+
+    def _file_dedup_key(self, path: str) -> Optional[Tuple[str, int, int, int]]:
+        try:
+            rp = os.path.realpath(path)
+            st = os.stat(rp)
+            return (rp, st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
     def submit(self, companion_elf: str, *, run_async: bool = False) -> Dict[str, Any]:
         if not companion_elf or not isinstance(companion_elf, str):
@@ -1020,20 +1508,40 @@ class StaticPreflightJobManager:
                     self._jobs.popitem(last=False)
             return {"success": True, "job_id": job_id, "status": "completed", "manifest": res}
 
-        job_id = secrets.token_urlsafe(12)
-        rec = {
-            "job_id": job_id,
-            "status": "running",
-            "companion_elf": companion_elf,
-            "created_at": time.time(),
-            "completed_at": None,
-            "manifest": None,
-            "error": None,
-        }
+        dkey = self._file_dedup_key(companion_elf)
         with self._lock:
+            if dkey is not None and dkey in self._inflight_by_key:
+                existing_id = self._inflight_by_key[dkey]
+                existing = self._jobs.get(existing_id)
+                if existing is not None and existing.get("status") == "running":
+                    return {"success": True, "job_id": existing_id, "status": "running", "deduplicated": True}
+            if self._active_count >= self.MAX_PENDING_JOBS:
+                return {
+                    "success": False,
+                    "error": {
+                        "code": "PREFLIGHT_BUSY",
+                        "message": f"At most {self.MAX_PENDING_JOBS} pending/running static preflight jobs allowed",
+                    },
+                }
+            job_id = secrets.token_urlsafe(12)
+            rec = {
+                "job_id": job_id,
+                "status": "running",
+                "companion_elf": companion_elf,
+                "created_at": time.time(),
+                "completed_at": None,
+                "manifest": None,
+                "error": None,
+            }
             self._jobs[job_id] = rec
+            if dkey is not None:
+                self._inflight_by_key[dkey] = job_id
+            self._active_count += 1
             while len(self._jobs) > self.MAX_JOBS:
-                self._jobs.popitem(last=False)
+                evicted_id, evicted = self._jobs.popitem(last=False)
+                if evicted.get("status") == "running":
+                    self._jobs[evicted_id] = evicted
+                    break
 
         def _worker() -> None:
             try:
@@ -1055,6 +1563,11 @@ class StaticPreflightJobManager:
                         cur["completed_at"] = time.time()
                         cur["status"] = "error"
                         cur["error"] = {"code": "PREFLIGHT_ERROR", "message": str(exc)}
+            finally:
+                with self._lock:
+                    self._active_count = max(0, self._active_count - 1)
+                    if dkey is not None and self._inflight_by_key.get(dkey) == job_id:
+                        self._inflight_by_key.pop(dkey, None)
 
         self._pool.submit(_worker)
         return {"success": True, "job_id": job_id, "status": "running"}

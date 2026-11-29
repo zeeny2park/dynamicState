@@ -3471,6 +3471,10 @@ class WebApiAdapter:
             from extractor.preflight_focus import FocusSelectionError, normalize_and_validate_focus_selection
             try:
                 focus_selection = normalize_and_validate_focus_selection(params.get("focus_selection"))
+                if focus_selection.get("preflight_token"):
+                    tok_ok, tok_err = self.preflight_sessions.verify_selection(focus_selection)
+                    if not tok_ok:
+                        return {"success": False, "error": {"code": "FORGED_OR_STALE_PREFLIGHT_PROVENANCE", "message": str(tok_err)}}
             except FocusSelectionError as fexc:
                 return {"success": False, "error": {"code": fexc.code, "message": fexc.message}}
         return {"success": True, "args": {
@@ -3541,20 +3545,58 @@ class WebApiAdapter:
                 mgr = self._preflight_jobs = StaticPreflightJobManager()
             return mgr
 
+    @property
+    def preflight_sessions(self):
+        with _JOBS_INIT_LOCK:
+            reg = getattr(self, "_preflight_sessions", None)
+            if reg is None:
+                from extractor.preflight_focus import PreflightSessionRegistry
+                reg = self._preflight_sessions = PreflightSessionRegistry()
+            return reg
+
     def _build_preflight_adapter(self, params: Dict[str, Any]):
+        """Resolve target adapter through the same AdapterRegistry path as diagnose().
+
+        Never falls back to LocalTargetAdapter when a remote or non-local transport was requested.
+        """
+        from extractor.adapters import DEFAULT_ADAPTER_REGISTRY
+        raw_transport = str(params.get("transport") or "").strip().lower() or None
+        raw_uri = str(params.get("target_uri") or "").strip() or None
         remote_host = (params.get("remote_host") or "").strip() or None
+        raw_tp = params.get("transport_params")
+        if raw_tp is not None and not isinstance(raw_tp, dict):
+            raise ValueError("transport_params must be an object")
+
+        if raw_uri or (raw_transport and raw_transport != "local"):
+            tid, merged_tp = DEFAULT_ADAPTER_REGISTRY.normalize_request({
+                "transport": raw_transport,
+                "target_uri": raw_uri,
+                "transport_params": dict(raw_tp or {}),
+            })
+            desc = DEFAULT_ADAPTER_REGISTRY.get(tid)
+            if desc is None:
+                raise ValueError(f"Unknown transport '{tid}'")
+            ok_tp, tp_err = DEFAULT_ADAPTER_REGISTRY.validate_transport_params(tid, merged_tp)
+            if not ok_tp:
+                raise ValueError(str(tp_err))
+            return DEFAULT_ADAPTER_REGISTRY.dispatch({
+                "transport": tid,
+                "target_uri": raw_uri,
+                "transport_params": dict(merged_tp),
+            })
+
         if remote_host:
-            from extractor.target_adapter import RemoteSshTargetAdapter
-            return RemoteSshTargetAdapter(
-                host=remote_host,
-                user=(params.get("ssh_user") or "").strip() or None,
-                port=_safe_int(params.get("ssh_port"), 22, 1, 65535),
-                ssh_key=(params.get("ssh_key") or "").strip() or None,
-                proxy_jump=(params.get("ssh_proxy_jump") or "").strip() or None,
-                collector_path=(params.get("collector_path") or "").strip() or None,
-            )
-        from extractor.target_adapter import LocalTargetAdapter
-        return LocalTargetAdapter()
+            ssh_params = {
+                "host": remote_host,
+                "user": (params.get("ssh_user") or "").strip() or None,
+                "port": _safe_int(params.get("ssh_port"), 22, 1, 65535),
+                "ssh_key": (params.get("ssh_key") or "").strip() or None,
+                "proxy_jump": (params.get("ssh_proxy_jump") or "").strip() or None,
+                "collector_path": (params.get("collector_path") or "").strip() or None,
+            }
+            return DEFAULT_ADAPTER_REGISTRY.dispatch({"transport": "ssh", "transport_params": ssh_params})
+
+        return DEFAULT_ADAPTER_REGISTRY.dispatch({"transport": "local", "transport_params": {}})
 
     def preflight_static_api(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """POST /api/diagnose/preflight/static: host-side static analysis of a non-stripped companion ELF."""
@@ -3572,10 +3614,10 @@ class WebApiAdapter:
         """POST /api/diagnose/preflight/xray: verify companion ELF identity/Build ID then return runtime X-Ray blueprint."""
         from extractor.preflight_focus import validate_companion_elf_binding
         try:
+            adapter = self._build_preflight_adapter(params)
             pid, companion_elf, remote_host, ssh_user, ssh_port, ssh_key, ssh_proxy_jump = self._resolve_watch_target(params)
         except Exception as exc:
             return {"success": False, "error": {"code": "INVALID_TARGET", "message": str(exc)}}
-        adapter = self._build_preflight_adapter(params)
         binding = validate_companion_elf_binding(adapter, pid, companion_elf)
         if not binding.get("valid"):
             return {
@@ -3592,11 +3634,26 @@ class WebApiAdapter:
             "ssh_key": ssh_key,
             "ssh_proxy_jump": ssh_proxy_jump,
         })
+        obs_exprs: List[str] = []
+        if bp.get("success") and isinstance(bp.get("data"), dict):
+            cats = bp["data"].get("categories") or {}
+            for items in cats.values():
+                if isinstance(items, list):
+                    for it in items:
+                        if isinstance(it, dict) and (it.get("name") or it.get("expression")):
+                            obs_exprs.append(str(it.get("name") or it.get("expression")))
+        pf_token = self.preflight_sessions.record_observation(
+            token=params.get("preflight_token"),
+            pid=pid,
+            process_identity=binding.get("process_identity") or {},
+            build_id=(binding.get("elf_identity") or {}).get("build_id") or "",
+            expressions=obs_exprs,
+        )
         if not bp.get("success"):
-            # Isolate partial X-Ray failure while still returning verified binding
             return {
                 "success": True,
                 "partial": True,
+                "preflight_token": pf_token,
                 "binding": _to_json_serializable(binding),
                 "xray": None,
                 "warnings": [str((bp.get("error") or {}).get("message") or "X-Ray blueprint unavailable")],
@@ -3604,6 +3661,7 @@ class WebApiAdapter:
         return {
             "success": True,
             "partial": False,
+            "preflight_token": pf_token,
             "binding": _to_json_serializable(binding),
             "xray": _to_json_serializable(bp.get("data")),
             "warnings": [],
@@ -3613,10 +3671,10 @@ class WebApiAdapter:
         """POST /api/diagnose/preflight/pool: validate target binding and scan memory pool/buffer array."""
         from extractor.preflight_focus import validate_companion_elf_binding
         try:
+            adapter = self._build_preflight_adapter(params)
             pid, companion_elf, remote_host, ssh_user, ssh_port, ssh_key, ssh_proxy_jump = self._resolve_watch_target(params)
         except Exception as exc:
             return {"success": False, "error": {"code": "INVALID_TARGET", "message": str(exc)}}
-        adapter = self._build_preflight_adapter(params)
         binding = validate_companion_elf_binding(adapter, pid, companion_elf)
         if not binding.get("valid"):
             return {
@@ -3635,6 +3693,21 @@ class WebApiAdapter:
             "ssh_proxy_jump": ssh_proxy_jump,
         })
         if res.get("success"):
+            base_expr = str(params.get("base_expression") or params.get("expression") or "").strip()
+            obs_exprs = [base_expr] if base_expr else []
+            slots = (res.get("data") or {}).get("slots") or []
+            clean_base = base_expr.lstrip("*")
+            for idx, sl in enumerate(slots):
+                s_idx = sl.get("index", idx) if isinstance(sl, dict) else idx
+                if clean_base:
+                    obs_exprs.append(f"{clean_base}[{s_idx}]")
+            res["preflight_token"] = self.preflight_sessions.record_observation(
+                token=params.get("preflight_token"),
+                pid=pid,
+                process_identity=binding.get("process_identity") or {},
+                build_id=(binding.get("elf_identity") or {}).get("build_id") or "",
+                expressions=obs_exprs,
+            )
             res["binding"] = _to_json_serializable(binding)
         return _to_json_serializable(res)
 
@@ -3642,10 +3715,10 @@ class WebApiAdapter:
         """POST /api/diagnose/preflight/owners: validate target binding and find owner threads/global refs for a buffer."""
         from extractor.preflight_focus import validate_companion_elf_binding
         try:
+            adapter = self._build_preflight_adapter(params)
             pid, companion_elf, remote_host, ssh_user, ssh_port, ssh_key, ssh_proxy_jump = self._resolve_watch_target(params)
         except Exception as exc:
             return {"success": False, "error": {"code": "INVALID_TARGET", "message": str(exc)}}
-        adapter = self._build_preflight_adapter(params)
         binding = validate_companion_elf_binding(adapter, pid, companion_elf)
         if not binding.get("valid"):
             return {
@@ -3664,6 +3737,16 @@ class WebApiAdapter:
             "ssh_proxy_jump": ssh_proxy_jump,
         })
         if res.get("success"):
+            t_expr = str(params.get("target_expression") or params.get("expression") or "").strip()
+            matched_tids = [int(m["tid"]) for m in ((res.get("data") or {}).get("matched_threads") or []) if isinstance(m, dict) and m.get("tid")]
+            res["preflight_token"] = self.preflight_sessions.record_observation(
+                token=params.get("preflight_token"),
+                pid=pid,
+                process_identity=binding.get("process_identity") or {},
+                build_id=(binding.get("elf_identity") or {}).get("build_id") or "",
+                expressions=[t_expr] if t_expr else [],
+                tids=matched_tids,
+            )
             res["binding"] = _to_json_serializable(binding)
         return _to_json_serializable(res)
 
@@ -3671,10 +3754,10 @@ class WebApiAdapter:
         """POST /api/diagnose/preflight/threads: validate target binding and inspect live runtime threads."""
         from extractor.preflight_focus import validate_companion_elf_binding
         try:
+            adapter = self._build_preflight_adapter(params)
             pid, companion_elf, remote_host, ssh_user, ssh_port, ssh_key, ssh_proxy_jump = self._resolve_watch_target(params)
         except Exception as exc:
             return {"success": False, "error": {"code": "INVALID_TARGET", "message": str(exc)}}
-        adapter = self._build_preflight_adapter(params)
         binding = validate_companion_elf_binding(adapter, pid, companion_elf)
         if not binding.get("valid"):
             return {
@@ -3693,6 +3776,14 @@ class WebApiAdapter:
             "ssh_proxy_jump": ssh_proxy_jump,
         })
         if res.get("success"):
+            live_tids = [int(t["tid"]) for t in ((res.get("data") or {}).get("threads") or []) if isinstance(t, dict) and t.get("tid")]
+            res["preflight_token"] = self.preflight_sessions.record_observation(
+                token=params.get("preflight_token"),
+                pid=pid,
+                process_identity=binding.get("process_identity") or {},
+                build_id=(binding.get("elf_identity") or {}).get("build_id") or "",
+                tids=live_tids,
+            )
             res["binding"] = _to_json_serializable(binding)
         return _to_json_serializable(res)
 

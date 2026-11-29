@@ -960,7 +960,8 @@
         };
       }),
       selection_origin: "web_ui_preflight",
-      evidence_basis: basis
+      evidence_basis: basis,
+      preflight_token: pf.preflightToken || undefined
     };
   }
 
@@ -1201,7 +1202,29 @@
     }
   }
 
-  var api = { STR: STR, reduce: reduce, render: render, renderIdle: renderIdle, renderPreflight: renderPreflight, buildFocusSelection: buildFocusSelection, renderChip: renderChip, announce: announce,
+  function resetPreflightState(uiState) {
+    if (!uiState) return;
+    uiState.preflight = {
+      selectedBuffers: [],
+      selectedThreads: [],
+      warnings: [],
+      staticManifest: null,
+      binding: null,
+      xray: null,
+      poolScan: null,
+      poolScanExpr: "",
+      owners: null,
+      ownersExpr: "",
+      threads: [],
+      preflightToken: "",
+      busyStatic: false,
+      busyBind: false,
+      pendingStaticElf: "",
+      error: ""
+    };
+  }
+
+  var api = { STR: STR, reduce: reduce, render: render, renderIdle: renderIdle, renderPreflight: renderPreflight, buildFocusSelection: buildFocusSelection, resetPreflightState: resetPreflightState, renderChip: renderChip, announce: announce,
     sortEvents: sortEvents, groupOf: groupOf, counts: counts, fmtMs: fmtMs, fmtBytes: fmtBytes, stageIndex: stageIndex,
     PHASES: PHASES, viewOf: viewOf, fillSlots: fillSlots, backLink: backLink, tr: tr, esc: esc, L: L };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
@@ -1580,7 +1603,7 @@
         drawNow();
         break;
       }
-      case "mode": readForm(); ui.form.mode = el.getAttribute("data-mode"); ui.formError = ""; drawNow(); break;
+      case "mode": readForm(); ui.form.mode = el.getAttribute("data-mode"); ui.formError = ""; resetPreflightState(ui); drawNow(); break;
       case "new": case "home":
         ev.preventDefault(); history.pushState(null, "", location.pathname); reset(); loadIdle(); drawNow();
         var tgt = document.querySelector('#form input[name="target"]'); if (tgt) tgt.focus();
@@ -1621,14 +1644,64 @@
       case "pf-static": {
         var f1 = readForm();
         if (!f1.debug_image) { ui.preflight.error = ui.lang === "ko" ? "비스트립 companion ELF 경로를 입력하세요." : "Enter the non-stripped companion ELF path."; drawNow(); break; }
-        ui.preflight.error = ""; ui.preflight.busyStatic = true; drawNow();
-        getJSON("api/diagnose/preflight/static", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ companion_elf: f1.debug_image }) })
+        if (ui.preflight.busyStatic && ui.preflight.pendingStaticElf === f1.debug_image) { break; }
+        ui.preflight.error = ""; ui.preflight.busyStatic = true; ui.preflight.pendingStaticElf = f1.debug_image; drawNow();
+        var pfGen = ++gen;
+        getJSON("api/diagnose/preflight/static", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ companion_elf: f1.debug_image, async: true }) })
           .then(function (b) {
-            ui.preflight.busyStatic = false;
-            if (!b || b.success === false) { ui.preflight.error = ((b && b.error && b.error.message) || "Static preflight failed"); }
-            else { ui.preflight.staticManifest = b.manifest || b; ui.preflight.warnings = (ui.preflight.staticManifest && ui.preflight.staticManifest.warnings) || []; }
+            if (pfGen !== gen) return;
+            if (!b || b.success === false) {
+              ui.preflight.busyStatic = false; ui.preflight.pendingStaticElf = "";
+              ui.preflight.error = ((b && b.error && b.error.message) || "Static preflight failed");
+              drawNow();
+              return;
+            }
+            if (b.status === "completed" && b.manifest) {
+              ui.preflight.busyStatic = false; ui.preflight.pendingStaticElf = "";
+              ui.preflight.staticManifest = b.manifest;
+              ui.preflight.warnings = (b.manifest && b.manifest.warnings) || [];
+              drawNow();
+              return;
+            }
+            var jid = b.job_id;
+            var startedAt = Date.now(), delayMs = 150, maxDeadlineMs = 30000;
+            function pollStatic() {
+              if (pfGen !== gen) return;
+              if ((Date.now() - startedAt) > maxDeadlineMs) {
+                ui.preflight.busyStatic = false; ui.preflight.pendingStaticElf = "";
+                ui.preflight.error = ui.lang === "ko" ? "정적 ELF 분석 시간이 초과되었습니다." : "Static ELF preflight polling timed out.";
+                drawNow();
+                return;
+              }
+              getJSON("api/diagnose/preflight/static/" + encodeURIComponent(jid)).then(function (p) {
+                if (pfGen !== gen) return;
+                if (!p || p.status === "error" || p.success === false) {
+                  ui.preflight.busyStatic = false; ui.preflight.pendingStaticElf = "";
+                  ui.preflight.error = ((p && p.error && p.error.message) || "Static preflight failed");
+                  drawNow();
+                } else if (p.status === "completed") {
+                  ui.preflight.busyStatic = false; ui.preflight.pendingStaticElf = "";
+                  ui.preflight.staticManifest = p.manifest || p;
+                  ui.preflight.warnings = (ui.preflight.staticManifest && ui.preflight.staticManifest.warnings) || [];
+                  drawNow();
+                } else {
+                  delayMs = Math.min(1000, Math.round(delayMs * 1.5));
+                  setTimeout(pollStatic, delayMs);
+                }
+              }).catch(function () {
+                if (pfGen !== gen) return;
+                ui.preflight.busyStatic = false; ui.preflight.pendingStaticElf = "";
+                ui.preflight.error = "Static preflight poll failed";
+                drawNow();
+              });
+            }
+            setTimeout(pollStatic, delayMs);
+          }).catch(function () {
+            if (pfGen !== gen) return;
+            ui.preflight.busyStatic = false; ui.preflight.pendingStaticElf = "";
+            ui.preflight.error = "Static preflight request failed";
             drawNow();
-          }).catch(function () { ui.preflight.busyStatic = false; ui.preflight.error = "Static preflight request failed"; drawNow(); });
+          });
         break;
       }
       case "pf-bind": {
@@ -1650,11 +1723,13 @@
             ui.preflight.binding = null; ui.preflight.xray = null;
           } else {
             ui.preflight.binding = xr.binding || null;
+            if (xr.preflight_token) ui.preflight.preflightToken = xr.preflight_token;
             ui.preflight.xray = xr.xray || null;
             ui.preflight.warnings = (xr.warnings || []).slice();
           }
           if (th && th.success && th.data) {
             ui.preflight.threads = th.data.threads || [];
+            if (th.preflight_token) ui.preflight.preflightToken = th.preflight_token;
           } else if (th && th.error) {
             ui.preflight.warnings = (ui.preflight.warnings || []).concat([th.error.message || "Thread inspection unavailable"]);
           }
@@ -1675,7 +1750,7 @@
           return getJSON("api/diagnose/preflight/pool", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqBody) });
         }).then(function (b) {
           if (!b || b.success === false) { ui.preflight.error = (b && b.error && b.error.message) || "Pool scan failed"; }
-          else { ui.preflight.poolScanExpr = pExpr; ui.preflight.poolScan = b.data || null; }
+          else { ui.preflight.poolScanExpr = pExpr; ui.preflight.poolScan = b.data || null; if (b.preflight_token) ui.preflight.preflightToken = b.preflight_token; }
           drawNow();
         }).catch(function () { ui.preflight.error = "Pool scan request failed"; drawNow(); });
         break;
@@ -1689,7 +1764,7 @@
           return getJSON("api/diagnose/preflight/owners", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqBody) });
         }).then(function (b) {
           if (!b || b.success === false) { ui.preflight.error = (b && b.error && b.error.message) || "Owner lookup failed"; }
-          else { ui.preflight.ownersExpr = tExpr; ui.preflight.owners = b.data || null; }
+          else { ui.preflight.ownersExpr = tExpr; ui.preflight.owners = b.data || null; if (b.preflight_token) ui.preflight.preflightToken = b.preflight_token; }
           drawNow();
         }).catch(function () { ui.preflight.error = "Owner lookup request failed"; drawNow(); });
         break;
@@ -1765,7 +1840,12 @@
       if (!ui.form.transport_params[m]) ui.form.transport_params[m] = {};
       ui.form.transport_params[m][tpKey] = (ev.target.type === "checkbox") ? !!ev.target.checked : ev.target.value;
     } else if (ev.target.name) {
-      ui.form[ev.target.name] = (ev.target.type === "checkbox") ? !!ev.target.checked : ev.target.value;
+      var prevVal = ui.form[ev.target.name];
+      var nextVal = (ev.target.type === "checkbox") ? !!ev.target.checked : ev.target.value;
+      ui.form[ev.target.name] = nextVal;
+      if (prevVal !== nextVal && (ev.target.name === "target" || ev.target.name === "debug_image" || ev.target.name === "remote_host" || ev.target.name === "ssh_port")) {
+        resetPreflightState(ui);
+      }
     }
   }
   document.addEventListener("input", _syncField);

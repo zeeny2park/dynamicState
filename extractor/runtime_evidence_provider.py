@@ -263,6 +263,8 @@ class RuntimeEvidenceProvider:
         # IMP-008: multi-observation memory investigation (leak_attribution.MemoryObservationConfig); None = legacy
         # single-sample behaviour of the memory branch (direct provider users / epoch-driven callers).
         self.memory_observation: Optional[Any] = None
+        self.focus_selection: Optional[Dict[str, Any]] = None
+        self._focus_epoch_cache: Dict[Tuple[int, Any, str], Any] = {}
 
     def _inspect_locks(self, pid: int, companion_elf: Optional[str]) -> Any:
         """One lock inspection (existing callstack/lock interface) widened with member / futex mutexes (IMP-010)."""
@@ -1168,6 +1170,269 @@ class RuntimeEvidenceProvider:
                     (dict(x[0]), {int(tk): tv for tk, tv in (x[1] or {}).items() if str(tk).isdigit()})
                     for x in v if len(x) == 2
                 ]
+
+
+    def collect_focus_observations(
+        self,
+        pid: int,
+        companion_elf: Optional[str],
+        focus_selection: Dict[str, Any],
+        *,
+        epoch_id: Optional[Any] = None,
+    ) -> Tuple[Dict[str, Any], List[RuntimeEvidenceRecord]]:
+        """Actively collect bounded, zero-stop runtime evidence for user-selected buffers and TIDs.
+
+        - Evaluates each selected buffer/slot expression via ``evaluate_dwarf_expression`` (never trusting
+          a raw client address as authority) and deduplicates reads within the same capture epoch.
+        - Validates each selected TID belongs to ``pid`` and collects per-TID thread state, callstack,
+          and lock/owner evidence via ``adapter.read_thread_samples`` and
+          ``watch_manager.inspect_thread_callstacks_and_locks(tid=...)``.
+        - In combined mode, checks whether an actual observed relationship links selected buffers and
+          selected threads (owner_tid match or runtime owner lookup).
+        - Isolates individual target failures so partial results are preserved.
+        """
+        from .preflight_focus import validate_live_tids
+
+        focus_digest = str(focus_selection.get("selection_digest") or "")
+        sel_origin = str(focus_selection.get("selection_origin") or "web_ui_preflight")
+        sel_buffers = list(focus_selection.get("buffers") or [])
+        sel_threads = list(focus_selection.get("threads") or [])
+        all_records: List[RuntimeEvidenceRecord] = []
+
+        inspected_buffers: List[Dict[str, Any]] = []
+        unresolved_buffers: List[Dict[str, Any]] = []
+        inspected_threads: List[Dict[str, Any]] = []
+        unresolved_threads: List[Dict[str, Any]] = []
+        observed_relationships: List[Dict[str, Any]] = []
+        executed_checks: List[str] = []
+
+        # 1. Selected buffer/slot collection (bounded DWARF expression evaluation, epoch-deduplicated)
+        for b in sel_buffers:
+            expr = str(b.get("expression") or b.get("symbol_path") or "").strip()
+            if not expr:
+                continue
+            cache_k = (int(pid), epoch_id, f"buf:{expr}")
+            if cache_k in self._focus_epoch_cache:
+                val_item, b_recs = self._focus_epoch_cache[cache_k]
+            else:
+                val_item, b_recs = self.evaluate_dwarf_expression(int(pid), companion_elf or "", expr)
+                self._focus_epoch_cache[cache_k] = (val_item, b_recs)
+            executed_checks.append(f"FOCUS_BUFFER:{expr}")
+
+            for r in b_recs:
+                if not isinstance(r.raw_details, dict):
+                    r.raw_details = {}
+                r.raw_details["focus_digest"] = focus_digest
+                r.raw_details["selection_origin"] = sel_origin
+                r.raw_details["pool_expression"] = b.get("pool_expression")
+                r.raw_details["slot_index"] = b.get("slot_index")
+                r.raw_details["requested_type_name"] = b.get("type_name")
+                all_records.append(r)
+
+            status_str = str((val_item or {}).get("status") or "").upper()
+            obs_val = (val_item or {}).get("value")
+            if status_str == "OBSERVED" or (obs_val is not None and status_str not in ("ERROR", "NOT_FOUND", "BUDGET_EXHAUSTED")):
+                # Preserve pointer/length/capacity/count/status/owner fields if struct decoded
+                extracted_fields: Dict[str, Any] = {}
+                if isinstance(obs_val, dict):
+                    for fk, fv in obs_val.items():
+                        extracted_fields[str(fk)] = fv
+                inspected_buffers.append({
+                    "expression": expr,
+                    "type_name": (val_item or {}).get("type") or b.get("type_name") or "",
+                    "pool_expression": b.get("pool_expression"),
+                    "slot_index": b.get("slot_index"),
+                    "address": (val_item or {}).get("address") or (hex((val_item or {})["address_int"]) if isinstance((val_item or {}).get("address_int"), int) else None),
+                    "observed_value": obs_val,
+                    "fields": extracted_fields,
+                    "evidence_ids": [r.evidence_id for r in b_recs],
+                    "status": "OBSERVED",
+                })
+            else:
+                unresolved_buffers.append({
+                    "expression": expr,
+                    "slot_index": b.get("slot_index"),
+                    "reason": str((val_item or {}).get("error") or status_str or "UNRESOLVED_EXPRESSION"),
+                    "evidence_ids": [r.evidence_id for r in b_recs],
+                })
+
+        # 2. Selected TID collection (validated against live PID; scoped per-TID)
+        if sel_threads:
+            req_tids = [int(t["tid"]) for t in sel_threads if t.get("tid") is not None]
+            valid_tids, invalid_tids, tid_err = validate_live_tids(self.adapter, int(pid), req_tids)
+            for bad_tid in invalid_tids:
+                reason = tid_err or f"TID {bad_tid} does not belong to live PID {pid}"
+                unresolved_threads.append({"tid": bad_tid, "reason": reason})
+                all_records.append(RuntimeEvidenceRecord(
+                    evidence_id=f"ev_{uuid.uuid4().hex[:12]}",
+                    collection_method="focus_thread_validation",
+                    target_pid=int(pid),
+                    source_variable=f"tid:{bad_tid}",
+                    observed_value=None,
+                    collection_scope="FOCUSED_THREAD",
+                    collection_status=COLLECTION_STATUS_UNAVAILABLE,
+                    limitations=[reason],
+                    provenance_class=PROVENANCE_LIVE_RUNTIME_CAPTURE,
+                    raw_details={"tid": bad_tid, "focus_digest": focus_digest, "error": reason},
+                ))
+
+            # Read thread samples once and filter to valid selected TIDs
+            samples_by_tid: Dict[int, Dict[str, Any]] = {}
+            if valid_tids and hasattr(self.adapter, "read_thread_samples"):
+                try:
+                    raw_samples = self.adapter.read_thread_samples(int(pid)) or []
+                    for s in raw_samples:
+                        if isinstance(s, dict) and s.get("tid") is not None:
+                            st_tid = int(s["tid"])
+                            if st_tid in valid_tids:
+                                samples_by_tid[st_tid] = dict(s)
+                except Exception:
+                    pass
+
+            for tid in valid_tids:
+                executed_checks.append(f"FOCUS_THREAD:{tid}")
+                cache_k = (int(pid), epoch_id, f"tid:{tid}")
+                if cache_k in self._focus_epoch_cache:
+                    t_info, t_err = self._focus_epoch_cache[cache_k]
+                else:
+                    t_info, t_err = None, None
+                    try:
+                        cs_kwargs: Dict[str, Any] = {
+                            "pid": int(pid),
+                            "companion_elf_path": companion_elf or "",
+                            "tid": int(tid),
+                            "max_frames": 12,
+                        }
+                        if hasattr(self.adapter, "is_remote") and self.adapter.is_remote():
+                            cs_kwargs["remote_host"] = getattr(self.adapter, "host", None)
+                            cs_kwargs["ssh_user"] = getattr(self.adapter, "user", None)
+                            cs_kwargs["ssh_port"] = getattr(self.adapter, "port", 22)
+                            cs_kwargs["ssh_key"] = getattr(self.adapter, "ssh_key", None)
+                            cs_kwargs["ssh_proxy_jump"] = getattr(self.adapter, "proxy_jump", None)
+                        t_info = self.watch_manager.inspect_thread_callstacks_and_locks(**cs_kwargs)
+                    except Exception as exc:
+                        t_err = f"{type(exc).__name__}: {exc}"
+                    self._focus_epoch_cache[cache_k] = (t_info, t_err)
+
+                thr_rows = (t_info or {}).get("threads") if isinstance(t_info, dict) else []
+                matched_row = next((r for r in (thr_rows or []) if isinstance(r, dict) and int(r.get("tid") or 0) == int(tid)), None)
+                sample_row = samples_by_tid.get(int(tid)) or {}
+
+                if matched_row is not None or sample_row:
+                    frames = (matched_row or {}).get("frames") or (matched_row or {}).get("callstack") or []
+                    top_frame = frames[0] if frames and isinstance(frames[0], dict) else None
+                    t_name = (matched_row or {}).get("name") or (matched_row or {}).get("thread_name") or sample_row.get("name") or sample_row.get("comm") or ""
+                    t_state = (matched_row or {}).get("state") or sample_row.get("state") or ""
+                    obs_payload = {
+                        "tid": int(tid),
+                        "thread_name": str(t_name),
+                        "state": str(t_state),
+                        "top_frame": top_frame,
+                        "frame_count": len(frames),
+                        "frames": frames[:8],
+                        "waiting_on_lock": bool((matched_row or {}).get("waiting_on_lock")),
+                        "lock_addr": (matched_row or {}).get("lock_addr") or (matched_row or {}).get("mutex_addr"),
+                        "syscall": sample_row.get("syscall") or (matched_row or {}).get("syscall"),
+                        "focus_digest": focus_digest,
+                        "selection_origin": sel_origin,
+                    }
+                    rec = RuntimeEvidenceRecord(
+                        evidence_id=f"ev_{uuid.uuid4().hex[:12]}",
+                        collection_method="focus_thread_inspection",
+                        target_pid=int(pid),
+                        source_variable=f"tid:{tid}",
+                        observed_value=obs_payload,
+                        collection_scope="FOCUSED_THREAD",
+                        collection_status=COLLECTION_STATUS_SUCCESS if matched_row is not None else COLLECTION_STATUS_PARTIAL,
+                        limitations=[f"Callstack inspection fallback: {t_err}"] if (t_err and matched_row is None) else [],
+                        provenance_class=PROVENANCE_LIVE_RUNTIME_CAPTURE,
+                        raw_details=obs_payload,
+                    )
+                    all_records.append(rec)
+                    inspected_threads.append({
+                        **obs_payload,
+                        "evidence_ids": [rec.evidence_id],
+                        "status": "OBSERVED" if matched_row is not None else "PARTIAL",
+                    })
+                else:
+                    reason = t_err or f"Unable to inspect live thread TID {tid}"
+                    unresolved_threads.append({"tid": int(tid), "reason": reason})
+                    all_records.append(RuntimeEvidenceRecord(
+                        evidence_id=f"ev_{uuid.uuid4().hex[:12]}",
+                        collection_method="focus_thread_inspection",
+                        target_pid=int(pid),
+                        source_variable=f"tid:{tid}",
+                        observed_value=None,
+                        collection_scope="FOCUSED_THREAD",
+                        collection_status=COLLECTION_STATUS_FAILED,
+                        limitations=[reason],
+                        provenance_class=PROVENANCE_LIVE_RUNTIME_CAPTURE,
+                        raw_details={"tid": int(tid), "focus_digest": focus_digest, "error": reason},
+                    ))
+
+        # 3. Combined buffer + thread relationship verification (ONLY when actually observed!)
+        if inspected_buffers and inspected_threads:
+            inspected_tid_set = {int(t["tid"]) for t in inspected_threads}
+            for ib in inspected_buffers:
+                expr = ib["expression"]
+                flds = ib.get("fields") or {}
+                owner_tid_val = flds.get("owner_tid")
+                if isinstance(owner_tid_val, int) and owner_tid_val in inspected_tid_set:
+                    observed_relationships.append({
+                        "relationship": "OBSERVED_OWNER_TID_MATCH",
+                        "buffer": expr,
+                        "tid": owner_tid_val,
+                        "evidence_basis": "OWNER_TID",
+                    })
+                # Also verify runtime owner lookup (cached per epoch)
+                own_k = (int(pid), epoch_id, f"own:{expr}")
+                if own_k in self._focus_epoch_cache:
+                    own_res = self._focus_epoch_cache[own_k]
+                else:
+                    try:
+                        own_kwargs: Dict[str, Any] = {
+                            "pid": int(pid),
+                            "companion_elf_path": companion_elf or "",
+                            "target_expression": expr,
+                        }
+                        if hasattr(self.adapter, "is_remote") and self.adapter.is_remote():
+                            own_kwargs["remote_host"] = getattr(self.adapter, "host", None)
+                            own_kwargs["ssh_user"] = getattr(self.adapter, "user", None)
+                            own_kwargs["ssh_port"] = getattr(self.adapter, "port", 22)
+                            own_kwargs["ssh_key"] = getattr(self.adapter, "ssh_key", None)
+                            own_kwargs["ssh_proxy_jump"] = getattr(self.adapter, "proxy_jump", None)
+                        own_res = self.watch_manager.find_symbol_owners_and_threads(**own_kwargs)
+                    except Exception:
+                        own_res = None
+                    self._focus_epoch_cache[own_k] = own_res
+                if isinstance(own_res, dict):
+                    for mt in (own_res.get("matched_threads") or []):
+                        if isinstance(mt, dict) and mt.get("tid") is not None and int(mt["tid"]) in inspected_tid_set:
+                            ev_kinds = [e.get("evidence_kind") for e in (mt.get("evidence") or []) if isinstance(e, dict) and e.get("evidence_kind")]
+                            observed_relationships.append({
+                                "relationship": "OBSERVED_RUNTIME_OWNER_REF",
+                                "buffer": expr,
+                                "tid": int(mt["tid"]),
+                                "thread_name": mt.get("thread_name") or "",
+                                "evidence_kinds": ev_kinds,
+                            })
+
+        total_requested = len(sel_buffers) + len(sel_threads)
+        total_inspected = len(inspected_buffers) + len(inspected_threads)
+        total_unresolved = len(unresolved_buffers) + len(unresolved_threads)
+        complete = bool(total_requested > 0 and total_unresolved == 0 and total_inspected == total_requested)
+
+        return {
+            "focus_digest": focus_digest,
+            "executed_focused_checks": executed_checks,
+            "inspected_buffers": inspected_buffers,
+            "unresolved_buffers": unresolved_buffers,
+            "inspected_threads": inspected_threads,
+            "unresolved_threads": unresolved_threads,
+            "observed_relationships": observed_relationships,
+            "evidence_ids": [r.evidence_id for r in all_records],
+            "complete": complete,
+        }, all_records
 
     def collect_for_recipe(
         self,

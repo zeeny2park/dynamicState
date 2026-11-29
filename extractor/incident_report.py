@@ -227,6 +227,8 @@ def result_from_session(session: Any) -> Dict[str, Any]:
     stop_ms = float(sec_b.get("target_stop_duration_ms") or 0.0)
     target: Dict[str, Any] = {"pid": session.pid, "process_name": sec_b.get("target_process_name"),
                               "debug_image": session.companion_elf, "abi": None}
+    if getattr(session, "focus_application", None) is not None:
+        target["focus_selection"] = dict(session.focus_application)
     if not sec_b.get("target_abi"):
         # Nothing was recorded at diagnosis time (older session): re-read now, labelled as such in the report; if the
         # process is gone the ABI stays unknown.
@@ -293,6 +295,8 @@ def session_report_extras(session: Any, report: Dict[str, Any]) -> Dict[str, Any
         "rejected_hypotheses": [h.to_dict() for h in session.rejected_hypotheses],
         "timeline": session.timeline,
         "diagnostic_limitations": ta.limitations if ta else [],
+        "focus_selection": getattr(session, "focus_selection", None),
+        "focus_application": getattr(session, "focus_application", None),
     }
 
 
@@ -348,6 +352,36 @@ def _compose_html(title: str, comp: Dict[str, Any], res: Dict[str, Any], report:
     detailed records."""
     from .report_visuals import build_visual_summary
     body = build_visual_summary(res, report, language, title=title, comp=comp, details=parts)
+    _fs = (res.get("target") or {}).get("focus_selection")
+    if isinstance(_fs, dict):
+        import html as _html
+        _hdr = "선택된 집중 대상" if language == "ko" else "Selected Focus"
+        _rows = [
+            f"<p><strong>Status:</strong> <code>{_html.escape(str(_fs.get('status', 'pending')))}</code> · "
+            f"<strong>Binding:</strong> <code>{_html.escape(str(_fs.get('binding_verification_status', 'UNVERIFIED')))}</code> · "
+            f"<strong>Digest:</strong> <code>{_html.escape(str(_fs.get('focus_digest') or '')[:16])}</code></p>"
+        ]
+        _sb = [str(b.get("expression") or "") for b in (_fs.get("selected_buffers") or []) if b.get("expression")]
+        _st = [str(t.get("tid")) for t in (_fs.get("selected_threads") or []) if t.get("tid") is not None]
+        if _sb:
+            _rows.append(f"<p><strong>Buffers:</strong> {', '.join(f'<code>{_html.escape(x)}</code>' for x in _sb[:8])}</p>")
+        if _st:
+            _rows.append(f"<p><strong>TIDs:</strong> {', '.join(f'<code>{_html.escape(x)}</code>' for x in _st[:8])}</p>")
+        _pl = list(_fs.get("planned_focused_checks") or [])
+        _ex = list(_fs.get("executed_focused_checks") or [])
+        if _pl or _ex:
+            _rows.append(f"<p><strong>Focused Checks:</strong> planned={len(_pl)}, executed={len(_ex)}</p>")
+        _evs = list(_fs.get("evidence_ids") or [])
+        if _evs:
+            _rows.append(f"<p><strong>Evidence IDs:</strong> {', '.join(f'<code>{_html.escape(str(x))}</code>' for x in _evs[:8])}</p>")
+        _rels = list(_fs.get("observed_relationships") or [])
+        if _rels:
+            _rows.append(f"<p><strong>Observed Relationships:</strong> {len(_rels)}</p>")
+        _unres = list(_fs.get("unresolved_buffers") or []) + list(_fs.get("unresolved_threads") or [])
+        if _unres:
+            _rows.append(f"<p><strong>Unresolved:</strong> {_html.escape('; '.join(str(u.get('reason') or u) for u in _unres[:4]))}</p>")
+        _card = f'<section class="card focus-summary"><h2>{_html.escape(_hdr)}</h2>{"".join(_rows)}</section>'
+        body = body + _card
     return _page(title, language, body)
 
 
@@ -558,6 +592,30 @@ def export_incident_report(
     appendix = _detail_appendix_markdown(parts, comp, li, repro) if markdown_detail else []
     report_markdown = _compose_markdown(title, comp, appendix)
 
+    _fs_md = (res.get("target") or {}).get("focus_selection")
+    if isinstance(_fs_md, dict) and "Selected Focus" not in report_markdown and "선택된 집중 대상" not in report_markdown:
+        _fhdr = "선택된 집중 대상" if language == "ko" else "Selected Focus"
+        _fl = [
+            f"## {_fhdr}",
+            "",
+            f"- Status: `{_fs_md.get('status', 'pending')}` · Binding: `{_fs_md.get('binding_verification_status', 'UNVERIFIED')}` · Digest: `{str(_fs_md.get('focus_digest') or '')[:16]}`",
+        ]
+        _sb = [str(b.get("expression") or "") for b in (_fs_md.get("selected_buffers") or []) if b.get("expression")]
+        _st = [str(t.get("tid")) for t in (_fs_md.get("selected_threads") or []) if t.get("tid") is not None]
+        if _sb:
+            _fl.append(f"- Buffers: {', '.join(f'`{x}`' for x in _sb[:8])}")
+        if _st:
+            _fl.append(f"- TIDs: {', '.join(f'`{x}`' for x in _st[:8])}")
+        _evs = list(_fs_md.get("evidence_ids") or [])
+        if _evs:
+            _fl.append(f"- Evidence IDs: {', '.join(f'`{x}`' for x in _evs[:8])}")
+        _rels = list(_fs_md.get("observed_relationships") or [])
+        if _rels:
+            _fl.append(f"- Observed Relationships: {len(_rels)}")
+        _unres = list(_fs_md.get("unresolved_buffers") or []) + list(_fs_md.get("unresolved_threads") or [])
+        if _unres:
+            _fl.append(f"- Unresolved: {len(_unres)} ({'; '.join(str(u.get('reason') or u) for u in _unres[:4])})")
+        report_markdown = report_markdown.rstrip() + "\n\n" + "\n".join(_fl) + "\n"
     report_html: Optional[str] = None
     if template_path and os.path.exists(template_path):
         with open(template_path, "r", encoding="utf-8") as tf:
