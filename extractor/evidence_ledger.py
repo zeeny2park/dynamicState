@@ -1802,7 +1802,20 @@ class EvidenceLedger:
             except Exception as rcpt_err:
                 raise ValueError(f"LiveCaptureReceipt malformed for record '{record.evidence_id}': {rcpt_err}")
 
-            exp_bid = t_ident.get("build_id") or t_ident.get("target_build_id")
+            live_bid_f = t_ident.get("live_build_id")
+            compat_bid_f = t_ident.get("build_id") or t_ident.get("target_build_id")
+            comp_bid_f = t_ident.get("companion_build_id")
+            if live_bid_f and compat_bid_f and str(live_bid_f).strip().lower() != str(compat_bid_f).strip().lower():
+                raise ValueError(
+                    f"Target identity conflict for record '{record.evidence_id}': "
+                    f"live_build_id={live_bid_f} != build_id={compat_bid_f}"
+                )
+            if live_bid_f and comp_bid_f and str(live_bid_f).strip().lower() != str(comp_bid_f).strip().lower():
+                raise ValueError(
+                    f"Target identity conflict for record '{record.evidence_id}': "
+                    f"live_build_id={live_bid_f} != companion_build_id={comp_bid_f}"
+                )
+            exp_bid = live_bid_f or compat_bid_f
             exp_snap = (record.snapshot_ref or {}).get("snapshot_id") if isinstance(record.snapshot_ref, dict) else None
             ok_rcpt, reason_rcpt = rcpt_obj.verify(
                 expected_session_id=record.session_id or self.session_id,

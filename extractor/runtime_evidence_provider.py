@@ -1465,6 +1465,7 @@ class RuntimeEvidenceProvider:
                 focus_selection,
                 companion_elf,
                 companion_build_id=companion_build_id,
+                capture_epoch=epoch_id,
                 force_live=True,
             )
             if id_ok and hasattr(self.adapter, "verify_pinned_identity"):

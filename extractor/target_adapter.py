@@ -1604,30 +1604,54 @@ class LocalTargetAdapter(TargetExecutionAdapter):
             return False, f"Liveness check failed for PID {pid}: {e}"
 
     def get_process_identity(self, pid: int, force: bool = False) -> Dict[str, Any]:
-        runtime_exe = ""
-        try:
-            runtime_exe = os.path.realpath(f"/proc/{pid}/exe")
-        except Exception:
-            pass
-
-        runtime_identity: Optional[BinaryIdentity] = None
-        if runtime_exe and os.path.exists(runtime_exe):
+        def _read_stat_start_time(p_id: int) -> str:
             try:
-                runtime_identity = inspect_elf(runtime_exe)
+                with open(f"/proc/{int(p_id)}/stat", "r", encoding="utf-8", errors="replace") as sf:
+                    raw_stat = sf.read().strip()
+                rparen = raw_stat.rfind(")")
+                if rparen != -1:
+                    after_comm = raw_stat[rparen + 1 :].strip().split()
+                    if len(after_comm) >= 20 and after_comm[19].isdigit():
+                        return after_comm[19]
             except Exception:
                 pass
+            return ""
 
-        start_time = ""
+        start_time = _read_stat_start_time(int(pid))
+        proc_exe_link = f"/proc/{int(pid)}/exe"
+        runtime_exe = ""
         try:
-            with open(f"/proc/{int(pid)}/stat", "r", encoding="utf-8", errors="replace") as sf:
-                raw_stat = sf.read().strip()
-            rparen = raw_stat.rfind(")")
-            if rparen != -1:
-                after_comm = raw_stat[rparen + 1 :].strip().split()
-                if len(after_comm) >= 20:
-                    start_time = after_comm[19]
+            runtime_exe = os.readlink(proc_exe_link)
         except Exception:
-            pass
+            try:
+                runtime_exe = os.path.realpath(proc_exe_link)
+            except Exception:
+                runtime_exe = ""
+
+        # Inspect /proc/<pid>/exe directly so replaced/deleted executables still yield the
+        # ACTUAL running kernel inode's ELF Build ID (never a newer file at the same path).
+        runtime_identity: Optional[BinaryIdentity] = None
+        exe_inode = 0
+        try:
+            st_exe = os.stat(proc_exe_link)
+            exe_inode = int(st_exe.st_ino)
+        except Exception:
+            exe_inode = 0
+        try:
+            runtime_identity = inspect_elf(proc_exe_link)
+        except Exception:
+            if runtime_exe and not runtime_exe.endswith(" (deleted)") and os.path.exists(runtime_exe):
+                try:
+                    runtime_identity = inspect_elf(runtime_exe)
+                except Exception:
+                    runtime_identity = None
+
+        # Re-read start_time after /proc/<pid>/exe inspection to detect PID reuse / exit mid-read
+        start_time_after = _read_stat_start_time(int(pid))
+        if not start_time or not start_time_after or start_time != start_time_after:
+            start_time = ""
+            runtime_identity = None
+            exe_inode = 0
 
         boot_id = ""
         try:
@@ -1636,12 +1660,12 @@ class LocalTargetAdapter(TargetExecutionAdapter):
         except Exception:
             boot_id = ""
 
-        exe_inode = 0
+        host_identity = ""
         try:
-            if runtime_exe and os.path.exists(runtime_exe):
-                exe_inode = int(os.stat(runtime_exe).st_ino)
+            from .trust_store import resolve_machine_id
+            host_identity = resolve_machine_id() or ""
         except Exception:
-            pass
+            host_identity = ""
 
         page_size = 4096
         try:
@@ -1651,8 +1675,9 @@ class LocalTargetAdapter(TargetExecutionAdapter):
 
         return {
             "pid": pid,
+            "host_identity": host_identity,
             "executable": runtime_exe,
-            "executable_identity": f"{runtime_exe}:{exe_inode}" if runtime_exe else "",
+            "executable_identity": f"{runtime_exe}:{exe_inode}" if (runtime_exe and exe_inode) else (runtime_exe or ""),
             "exe_inode": exe_inode,
             "start_time": start_time,
             "boot_id": boot_id,
@@ -1660,6 +1685,7 @@ class LocalTargetAdapter(TargetExecutionAdapter):
             "architecture": runtime_identity.architecture if runtime_identity else "unknown",
             "elf_type": runtime_identity.elf_type if runtime_identity else "unknown",
             "build_id": runtime_identity.build_id if runtime_identity else None,
+            "live_build_id": runtime_identity.build_id if runtime_identity else None,
             "pt_loads": runtime_identity.pt_loads if runtime_identity else [],
             "page_size": page_size,
             "is_remote": False,

@@ -516,13 +516,13 @@ def _read_live_process_identity(adapter: Any, pid: int, *, force: bool = False) 
                     d["architecture"] = d["arch"]
                 for k in (
                     "host_identity", "boot_id", "pid", "process_start_time",
-                    "executable", "process_name", "build_id", "architecture",
+                    "executable", "executable_identity", "process_name", "build_id", "architecture",
                     "elf_class", "endianness",
                 ):
                     if d.get(k) not in (None, ""):
                         ident[k] = d[k]
-        except Exception:
-            pass
+        except Exception as exc:
+            ident["_identity_error"] = f"{type(exc).__name__}"
 
     if "process_start_time" not in ident and hasattr(adapter, "read_target_file"):
         try:
@@ -583,131 +583,307 @@ def _read_live_process_identity(adapter: Any, pid: int, *, force: bool = False) 
 
 
 _HEX_BUILD_ID_RE = re.compile(r"^[0-9a-f]{8,128}$")
+CANONICAL_TARGET_IDENTITY_SCHEMA_VERSION = "1.0"
 
 
 def _norm_build_id(val: Any) -> Optional[str]:
     if val is None or isinstance(val, bool):
         return None
-    s = str(val).strip().lower()
+    if not isinstance(val, (str, bytes)):
+        return None
+    if isinstance(val, bytes):
+        val = val.decode("utf-8", errors="replace")
+    s = val.strip().lower()
     return s if s else None
+
+
+def _parse_positive_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            v = int(s)
+            return v if v > 0 else None
+    return None
+
+
+def _norm_start_time(val: Any) -> Tuple[Optional[str], bool]:
+    """Return (normalized_digits_str_or_None, is_malformed)."""
+    if val is None:
+        return None, False
+    if isinstance(val, bool):
+        return None, True
+    s = str(val).strip()
+    if not s:
+        return None, False
+    if not s.isdigit() or int(s) <= 0:
+        return s, True
+    return s, False
+
+
+def build_canonical_target_identity(
+    *,
+    pid: Optional[int] = None,
+    host_identity: Optional[str] = None,
+    boot_id: Optional[str] = None,
+    process_start_time: Optional[str] = None,
+    executable_path: Optional[str] = None,
+    executable_identity: Optional[str] = None,
+    live_build_id: Optional[str] = None,
+    companion_build_id: Optional[str] = None,
+    selection_build_id: Optional[str] = None,
+    capture_epoch: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Build the single canonical target identity representation (10 mandatory fields).
+
+    Explicitly separates ``live_build_id`` (actual running target executable Build ID),
+    ``companion_build_id`` (companion ELF Build ID), and ``selection_build_id`` (Focus
+    selection Build ID). For backward compatibility with existing receipt/ledger APIs that
+    read ``build_id``, ``build_id`` ALWAYS represents ``live_build_id`` ONLY and is NEVER
+    populated from ``companion_build_id`` or ``selection_build_id``. Missing fields remain ``None``.
+    """
+    eff_pid = _parse_positive_int(pid)
+    eff_host = str(host_identity).strip() if isinstance(host_identity, str) and host_identity.strip() else None
+    eff_boot = str(boot_id).strip() if isinstance(boot_id, str) and boot_id.strip() else None
+    eff_start, start_bad = _norm_start_time(process_start_time)
+    if start_bad:
+        eff_start = None
+    eff_live_bid = _norm_build_id(live_build_id)
+    eff_comp_bid = _norm_build_id(companion_build_id)
+    eff_sel_bid = _norm_build_id(selection_build_id)
+    eff_exe_path = str(executable_path).strip() if isinstance(executable_path, str) and executable_path.strip() else None
+    eff_exe = str(executable_identity).strip() if isinstance(executable_identity, str) and executable_identity.strip() else None
+    eff_epoch: Optional[int] = None
+    if capture_epoch is not None and not isinstance(capture_epoch, bool):
+        try:
+            eff_epoch = int(capture_epoch)
+        except (ValueError, TypeError):
+            eff_epoch = None
+
+    proc_ident = (
+        f"{eff_pid}:{eff_start}:{eff_boot}"
+        if (eff_pid is not None and eff_start is not None and eff_boot is not None)
+        else None
+    )
+
+    return {
+        "schema_version": CANONICAL_TARGET_IDENTITY_SCHEMA_VERSION,
+        "pid": eff_pid,
+        "host_identity": eff_host,
+        "boot_id": eff_boot,
+        "process_start_time": eff_start,
+        "executable_path": eff_exe_path,
+        "executable_identity": eff_exe,
+        "live_build_id": eff_live_bid,
+        "companion_build_id": eff_comp_bid,
+        "selection_build_id": eff_sel_bid,
+        "capture_epoch": eff_epoch,
+        # Compatibility projections (strictly live-target scoped; never substituted from companion ELF)
+        "process_identity": proc_ident,
+        "build_id": eff_live_bid,
+    }
+
+
+def migrate_target_identity(raw: Any) -> Optional[Dict[str, Any]]:
+    """Versioned migration for persisted legacy target_identity dicts.
+
+    Preserves existing legacy keys without fabricating missing fields or substituting
+    companion ELF identity for an unavailable live target identity.
+    """
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("schema_version") == CANONICAL_TARGET_IDENTITY_SCHEMA_VERSION and "live_build_id" in raw:
+        return dict(raw)
+    migrated = dict(raw)
+    migrated.setdefault("schema_version", CANONICAL_TARGET_IDENTITY_SCHEMA_VERSION)
+    if "live_build_id" not in migrated:
+        # Legacy records may store build_id only; preserve as live_build_id only if not marked companion-only
+        migrated["live_build_id"] = _norm_build_id(migrated.get("build_id"))
+    migrated.setdefault("companion_build_id", None)
+    migrated.setdefault("selection_build_id", None)
+    if "executable_path" not in migrated:
+        exe_raw = migrated.get("executable")
+        if not exe_raw and isinstance(migrated.get("executable_identity"), str):
+            exe_raw = migrated["executable_identity"].split(":")[0] or None
+        migrated["executable_path"] = exe_raw if isinstance(exe_raw, str) and exe_raw.strip() else None
+    return migrated
 
 
 def verify_focus_target_identity(
     adapter: Any,
-    pid: int,
+    pid: Any,
     focus_selection: Optional[Dict[str, Any]],
     companion_elf: Optional[str] = None,
     *,
     live_identity: Optional[Dict[str, Any]] = None,
     companion_build_id: Optional[str] = None,
+    capture_epoch: Optional[Any] = None,
     force_live: bool = True,
 ) -> Tuple[bool, Optional[str], Dict[str, Any]]:
-    """Fail-closed target identity verification for authoritative Focus capture.
+    """Total, fail-closed target identity verification for authoritative Focus capture.
 
-    Requires ALL 6 mandatory fields to be present, well-formed, and consistent:
+    Never raises on malformed inputs, missing fields, adapter errors, or process termination.
+    Requires ALL mandatory fields to be present, well-formed, and consistent:
       1. PID
       2. host_identity
       3. boot_id
-      4. process_start_time
+      4. process_start_time (positive integer jiffies)
       5. live_build_id (actual running target executable Build ID — NEVER substituted from companion ELF)
       6. companion_build_id (companion ELF Build ID)
 
-    Returns (ok, rejection_reason, identity_snapshot).
-    Missing, unavailable, malformed, or mismatched values ALWAYS fail closed (ok=False).
+    Returns (ok, rejection_reason, canonical_identity_snapshot).
     """
-    fs = focus_selection if isinstance(focus_selection, dict) else {}
-    fs_target = fs.get("target") if isinstance(fs.get("target"), dict) else {}
-    fs_pi = fs_target.get("process_identity") if isinstance(fs_target.get("process_identity"), dict) else {}
-    fs_dbg = fs.get("debug_image") if isinstance(fs.get("debug_image"), dict) else {}
+    try:
+        fs = focus_selection if isinstance(focus_selection, dict) else {}
+        fs_target = fs.get("target") if isinstance(fs.get("target"), dict) else {}
+        fs_pi = fs_target.get("process_identity") if isinstance(fs_target.get("process_identity"), dict) else {}
+        fs_dbg = fs.get("debug_image") if isinstance(fs.get("debug_image"), dict) else {}
 
-    live_pi: Dict[str, Any] = dict(live_identity) if isinstance(live_identity, dict) else {}
-    if not live_pi and adapter is not None and isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
-        try:
-            live_pi = _read_live_process_identity(adapter, int(pid), force=force_live)
-        except Exception:
-            live_pi = {}
+        sess_pid = _parse_positive_int(pid)
+        if sess_pid is None or sess_pid <= 1:
+            snap = build_canonical_target_identity(capture_epoch=capture_epoch)
+            return False, "invalid_session_pid", snap
 
-    comp_bid = _norm_build_id(companion_build_id)
-    if not comp_bid and companion_elf and os.path.exists(str(companion_elf)):
-        try:
-            from .target_adapter import inspect_elf
-            c_info = inspect_elf(str(companion_elf))
-            comp_bid = _norm_build_id(getattr(c_info, "build_id", None))
-        except Exception:
-            comp_bid = None
+        # Query fresh live identity from adapter unless explicitly provided
+        live_pi: Dict[str, Any] = {}
+        adapter_err: Optional[str] = None
+        if isinstance(live_identity, dict):
+            live_pi = dict(live_identity)
+        elif adapter is not None:
+            try:
+                live_pi = _read_live_process_identity(adapter, sess_pid, force=force_live)
+                if not isinstance(live_pi, dict):
+                    live_pi = {}
+                    adapter_err = "malformed_adapter_identity_response"
+            except Exception as exc:
+                live_pi = {}
+                adapter_err = f"adapter_identity_error:{type(exc).__name__}"
 
-    sel_pid_raw = fs_target.get("pid") if fs_target.get("pid") is not None else fs_pi.get("pid")
-    live_pid_raw = live_pi.get("pid")
-    sel_host = str(fs_pi.get("host_identity") or "").strip()
-    live_host = str(live_pi.get("host_identity") or live_pi.get("host") or "").strip()
-    sel_boot = str(fs_pi.get("boot_id") or "").strip()
-    live_boot = str(live_pi.get("boot_id") or "").strip()
-    sel_start = str(fs_pi.get("process_start_time") if fs_pi.get("process_start_time") is not None else "").strip()
-    live_start_raw = live_pi.get("process_start_time") if live_pi.get("process_start_time") is not None else live_pi.get("start_time")
-    live_start = str(live_start_raw if live_start_raw is not None else "").strip()
-    sel_bid = _norm_build_id(fs_dbg.get("build_id") or fs_target.get("build_id"))
-    live_bid = _norm_build_id(live_pi.get("build_id") or live_pi.get("exe_build_id"))
+        # Resolve companion ELF Build ID independently (never substituted into live_build_id)
+        comp_bid_raw = companion_build_id
+        if comp_bid_raw is None and companion_elf and isinstance(companion_elf, str) and os.path.exists(companion_elf):
+            try:
+                from .target_adapter import inspect_elf
+                c_info = inspect_elf(companion_elf)
+                comp_bid_raw = getattr(c_info, "build_id", None)
+            except Exception:
+                comp_bid_raw = None
 
-    snapshot: Dict[str, Any] = {
-        "pid": int(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None,
-        "host_identity": live_host or None,
-        "boot_id": live_boot or None,
-        "process_start_time": live_start or None,
-        "live_build_id": live_bid,
-        "companion_build_id": comp_bid,
-        "selection_build_id": sel_bid,
-    }
+        live_pid_raw = live_pi.get("pid")
+        live_pid = _parse_positive_int(live_pid_raw)
+        sel_pid_raw = fs_target.get("pid") if fs_target.get("pid") is not None else fs_pi.get("pid")
+        sel_pid = _parse_positive_int(sel_pid_raw)
 
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
-        return False, "invalid_session_pid", snapshot
-    if sel_pid_raw is None or isinstance(sel_pid_raw, bool) or not str(sel_pid_raw).strip().isdigit():
-        return False, "missing_selection_pid", snapshot
-    if int(str(sel_pid_raw).strip()) != int(pid):
-        return False, f"target_pid_mismatch:selection={sel_pid_raw}:session={pid}", snapshot
-    if live_pid_raw is None or isinstance(live_pid_raw, bool) or int(live_pid_raw) != int(pid):
-        return False, f"live_pid_mismatch:live={live_pid_raw}:session={pid}", snapshot
+        sel_host = str(fs_pi.get("host_identity")).strip() if isinstance(fs_pi.get("host_identity"), str) else ""
+        live_host_raw = live_pi.get("host_identity") or live_pi.get("host")
+        live_host = str(live_host_raw).strip() if isinstance(live_host_raw, str) else ""
 
-    if not sel_host:
-        return False, "missing_selection_host_identity", snapshot
-    if not live_host:
-        return False, "missing_live_host_identity", snapshot
-    if sel_host != live_host:
-        return False, f"host_identity_mismatch:selection={sel_host}:live={live_host}", snapshot
+        sel_boot = str(fs_pi.get("boot_id")).strip() if isinstance(fs_pi.get("boot_id"), str) else ""
+        live_boot = str(live_pi.get("boot_id")).strip() if isinstance(live_pi.get("boot_id"), str) else ""
 
-    if not sel_boot:
-        return False, "missing_selection_boot_id", snapshot
-    if not live_boot:
-        return False, "missing_live_boot_id", snapshot
-    if sel_boot != live_boot:
-        return False, f"boot_id_mismatch:selection={sel_boot}:live={live_boot}", snapshot
+        sel_start, sel_start_bad = _norm_start_time(fs_pi.get("process_start_time"))
+        live_start_raw = (
+            live_pi.get("process_start_time")
+            if live_pi.get("process_start_time") is not None
+            else live_pi.get("start_time")
+        )
+        live_start, live_start_bad = _norm_start_time(live_start_raw)
 
-    if not sel_start:
-        return False, "missing_selection_process_start_time", snapshot
-    if not live_start:
-        return False, "missing_live_process_start_time", snapshot
-    if sel_start != live_start:
-        return False, f"process_start_time_mismatch:selection={sel_start}:live={live_start}", snapshot
+        sel_bid = _norm_build_id(fs_dbg.get("build_id") or fs_target.get("build_id"))
+        live_bid = _norm_build_id(live_pi.get("build_id") or live_pi.get("exe_build_id"))
+        comp_bid = _norm_build_id(comp_bid_raw)
+        live_exe_path = live_pi.get("executable")
+        live_exe_id = live_pi.get("executable_identity") or live_exe_path
 
-    if not live_bid:
-        return False, "missing_live_target_build_id", snapshot
-    if not _HEX_BUILD_ID_RE.match(live_bid):
-        return False, f"malformed_live_target_build_id:{live_bid}", snapshot
+        snapshot = build_canonical_target_identity(
+            pid=live_pid if live_pid is not None else sess_pid,
+            host_identity=live_host or None,
+            boot_id=live_boot or None,
+            process_start_time=live_start if not live_start_bad else None,
+            executable_path=live_exe_path if isinstance(live_exe_path, str) else None,
+            executable_identity=live_exe_id if isinstance(live_exe_id, str) else None,
+            live_build_id=live_bid if (live_bid and _HEX_BUILD_ID_RE.match(live_bid)) else None,
+            companion_build_id=comp_bid if (comp_bid and _HEX_BUILD_ID_RE.match(comp_bid)) else None,
+            selection_build_id=sel_bid if (sel_bid and _HEX_BUILD_ID_RE.match(sel_bid)) else None,
+            capture_epoch=capture_epoch,
+        )
 
-    if not sel_bid:
-        return False, "missing_selection_build_id", snapshot
-    if not _HEX_BUILD_ID_RE.match(sel_bid):
-        return False, f"malformed_selection_build_id:{sel_bid}", snapshot
-    if not comp_bid:
-        return False, "missing_companion_elf_build_id", snapshot
-    if not _HEX_BUILD_ID_RE.match(comp_bid):
-        return False, f"malformed_companion_elf_build_id:{comp_bid}", snapshot
+        if adapter_err is None and live_pi.get("_identity_error"):
+            adapter_err = f"adapter_identity_error:{live_pi['_identity_error']}"
+        if adapter_err is not None:
+            return False, adapter_err, snapshot
 
-    if sel_bid != live_bid:
-        return False, f"build_id_mismatch:selection={sel_bid}:live={live_bid}", snapshot
-    if comp_bid != live_bid:
-        return False, f"build_id_mismatch:companion={comp_bid}:live={live_bid}", snapshot
+        # 1. PID checks (reject booleans, non-numeric strings, mismatches)
+        if sel_pid_raw is None:
+            return False, "missing_selection_pid", snapshot
+        if sel_pid is None or sel_pid <= 1:
+            return False, f"malformed_selection_pid:{sel_pid_raw!r}", snapshot
+        if sel_pid != sess_pid:
+            return False, f"target_pid_mismatch:selection={sel_pid}:session={sess_pid}", snapshot
+        if live_pid_raw is None:
+            return False, "missing_live_pid", snapshot
+        if live_pid is None or live_pid <= 1:
+            return False, f"malformed_live_pid:{live_pid_raw!r}", snapshot
+        if live_pid != sess_pid:
+            return False, f"live_pid_mismatch:live={live_pid}:session={sess_pid}", snapshot
 
-    return True, None, snapshot
+        # 2. Host identity
+        if not sel_host:
+            return False, "missing_selection_host_identity", snapshot
+        if not live_host:
+            return False, "missing_live_host_identity", snapshot
+        if sel_host != live_host:
+            return False, f"host_identity_mismatch:selection={sel_host}:live={live_host}", snapshot
+
+        # 3. Boot ID
+        if not sel_boot:
+            return False, "missing_selection_boot_id", snapshot
+        if not live_boot:
+            return False, "missing_live_boot_id", snapshot
+        if sel_boot != live_boot:
+            return False, f"boot_id_mismatch:selection={sel_boot}:live={live_boot}", snapshot
+
+        # 4. Process start time
+        if sel_start_bad:
+            return False, f"malformed_selection_process_start_time:{sel_start!r}", snapshot
+        if not sel_start:
+            return False, "missing_selection_process_start_time", snapshot
+        if live_start_bad:
+            return False, f"malformed_live_process_start_time:{live_start!r}", snapshot
+        if not live_start:
+            return False, "missing_live_process_start_time", snapshot
+        if sel_start != live_start:
+            return False, f"process_start_time_mismatch:selection={sel_start}:live={live_start}", snapshot
+
+        # 5. Live target executable Build ID (NEVER substituted from companion ELF)
+        if not live_bid:
+            return False, "missing_live_target_build_id", snapshot
+        if not _HEX_BUILD_ID_RE.match(live_bid):
+            return False, f"malformed_live_target_build_id:{live_bid}", snapshot
+
+        # 6. Selection Build ID & Companion ELF Build ID
+        if not sel_bid:
+            return False, "missing_selection_build_id", snapshot
+        if not _HEX_BUILD_ID_RE.match(sel_bid):
+            return False, f"malformed_selection_build_id:{sel_bid}", snapshot
+        if not comp_bid:
+            return False, "missing_companion_elf_build_id", snapshot
+        if not _HEX_BUILD_ID_RE.match(comp_bid):
+            return False, f"malformed_companion_elf_build_id:{comp_bid}", snapshot
+
+        if sel_bid != live_bid:
+            return False, f"build_id_mismatch:selection={sel_bid}:live={live_bid}", snapshot
+        if comp_bid != live_bid:
+            return False, f"build_id_mismatch:companion={comp_bid}:live={live_bid}", snapshot
+
+        return True, None, snapshot
+    except Exception as exc:
+        return False, f"identity_verification_exception:{type(exc).__name__}", build_canonical_target_identity(
+            capture_epoch=capture_epoch
+        )
 
 
 def list_live_process_tids(adapter: Any, pid: int) -> Tuple[Optional[Set[int]], Optional[str]]:

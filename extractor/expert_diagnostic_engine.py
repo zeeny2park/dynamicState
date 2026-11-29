@@ -2258,36 +2258,56 @@ class AdaptiveInvestigationSession:
                     except Exception:
                         cached_ident = None
 
-            # Preserve real process_identity without fabrication
+            ev_ti = enriched_ev.get("target_identity") if isinstance(enriched_ev.get("target_identity"), dict) else {}
+            is_tx_scoped_ti = bool(ev_ti.get("schema_version") or "live_build_id" in ev_ti)
+
+            # Prefer transaction-scoped identity when available; never substitute companion ELF for live identity
             proc_id = (
-                getattr(self.target_assessment, "process_identity", None)
+                ev_ti.get("process_identity")
+                or (None if is_tx_scoped_ti else getattr(self.target_assessment, "process_identity", None))
                 or enriched_ev.get("process_identity")
-                or (enriched_ev.get("target_identity") or {}).get("process_identity")
                 or (cached_ident.get("process_identity") if cached_ident else None)
             )
             if proc_id:
                 t_ident["process_identity"] = proc_id
 
-            # Preserve real executable_identity without fabrication
             exe_id = (
-                getattr(self.target_assessment, "executable_identity", None)
+                ev_ti.get("executable_identity")
+                or (None if is_tx_scoped_ti else getattr(self.target_assessment, "executable_identity", None))
                 or enriched_ev.get("executable_identity")
-                or (enriched_ev.get("target_identity") or {}).get("executable_identity")
-                or self.companion_elf
+                or (None if is_tx_scoped_ti else self.companion_elf)
                 or (cached_ident.get("executable_identity") if cached_ident else None)
             )
             if exe_id:
                 t_ident["executable_identity"] = exe_id
 
-            # Preserve real build_id without fabrication (never fabricate fallback)
-            bid = (
-                getattr(self.target_assessment, "build_id", None)
-                or enriched_ev.get("build_id")
-                or (enriched_ev.get("target_identity") or {}).get("build_id")
-                or (cached_ident.get("build_id") if cached_ident else None)
-            )
-            if bid:
-                t_ident["build_id"] = bid
+            if is_tx_scoped_ti:
+                # Preserve canonical identity fields without semantic loss or companion-for-live substitution
+                for _ck in (
+                    "schema_version",
+                    "host_identity",
+                    "boot_id",
+                    "process_start_time",
+                    "executable_path",
+                    "live_build_id",
+                    "companion_build_id",
+                    "selection_build_id",
+                    "capture_epoch",
+                ):
+                    if _ck in ev_ti:
+                        t_ident[_ck] = ev_ti[_ck]
+                if ev_ti.get("live_build_id"):
+                    t_ident["build_id"] = ev_ti["live_build_id"]
+            else:
+                bid = (
+                    ev_ti.get("live_build_id")
+                    or ev_ti.get("build_id")
+                    or getattr(self.target_assessment, "build_id", None)
+                    or enriched_ev.get("build_id")
+                    or (cached_ident.get("build_id") if cached_ident else None)
+                )
+                if bid:
+                    t_ident["build_id"] = bid
 
             # Strict trust boundary:
             # LiveCaptureReceipt must originate authentically from trusted capture backend.
@@ -2579,20 +2599,24 @@ class AdaptiveInvestigationSession:
             "host_identity": raw_d.get("host_identity"),
             "boot_id": raw_d.get("boot_id"),
             "process_start_time": raw_d.get("process_start_time"),
-            "build_id": raw_d.get("build_id") or getattr(self.target_assessment, "build_id", None),
+            "build_id": (raw_d.get("target_identity") or {}).get("live_build_id") if isinstance(raw_d.get("target_identity"), dict) else None,
             "target_identity": (
                 dict(raw_d["target_identity"])
                 if isinstance(raw_d.get("target_identity"), dict) and raw_d["target_identity"]
                 else {
+                    "schema_version": "1.0",
                     "pid": rec.target_pid,
                     "host_identity": raw_d.get("host_identity"),
                     "boot_id": raw_d.get("boot_id"),
                     "process_start_time": raw_d.get("process_start_time"),
-                    "process_identity": getattr(self.target_assessment, "process_identity", None) or (
-                        (self.focus_selection or {}).get("target") or {}
-                    ).get("process_identity"),
-                    "executable_identity": getattr(self.target_assessment, "executable_identity", None) or self.companion_elf,
-                    "build_id": raw_d.get("build_id"),
+                    "executable_path": None,
+                    "executable_identity": None,
+                    "live_build_id": None,
+                    "companion_build_id": raw_d.get("build_id"),
+                    "selection_build_id": ((self.focus_selection or {}).get("debug_image") or {}).get("build_id") or None,
+                    "capture_epoch": capture_epoch,
+                    "process_identity": None,
+                    "build_id": None,
                 }
             ),
             "details": raw_d,
@@ -2643,18 +2667,45 @@ class AdaptiveInvestigationSession:
         if self.pid and int(self.pid) > 1 and self.adapter is not None:
             try:
                 from .preflight_focus import verify_focus_target_identity
-                _res_id_ok, _res_id_reason, _ = verify_focus_target_identity(
+                _res_id_ok, _res_id_reason, _res_id_snap = verify_focus_target_identity(
                     self.adapter,
                     int(self.pid),
                     self.focus_selection,
                     self.companion_elf,
+                    capture_epoch=fa.get("capture_epoch", getattr(self, "_focus_epoch", 1)),
                     force_live=True,
                 )
                 if not _res_id_ok:
                     fa["stale_identity_invalidated"] = True
                     fa["stale_identity_reason"] = _res_id_reason
+                    fa["identity_verified"] = False
+                    fa["requires_new_capture_epoch"] = True
+                    fa["status"] = "stale_identity"
+                    fa["current_target_identity"] = _res_id_snap
                     if hasattr(self.evidence_provider, "_focus_epoch_cache"):
                         self.evidence_provider._focus_epoch_cache.clear()
+                    # Retain historical evidence without deleting it, but reclassify as historical/unverified
+                    # for the current target so stale evidence cannot authorize current conclusions.
+                    _pt_s = fa.setdefault("provenance_trust", {
+                        "authoritative_ids": [], "unverified_ids": [], "has_production_receipt": False,
+                    })
+                    _hist = list(_pt_s.get("historical_unverified_ids") or [])
+                    for _aid in list(_pt_s.get("authoritative_ids") or []) + list(fa.get("evidence_ids") or []):
+                        if _aid and _aid not in _hist:
+                            _hist.append(_aid)
+                    _pt_s["historical_unverified_ids"] = _hist
+                    _pt_s["authoritative_ids"] = []
+                    _pt_s["has_production_receipt"] = False
+                    _pt_s["receipt_rejection_reason"] = _res_id_reason
+                    _ob = fa.setdefault("observation_breakdown", {"fresh": 0, "cached": 0, "historical": 0})
+                    _ob["historical"] = len(_hist)
+                    _ob["fresh"] = 0
+                    self._focus_collected = True
+                    if self.target_assessment is not None:
+                        _lim = f"Stale Focus target identity invalidated on resume ({_res_id_reason}); new capture epoch required"
+                        if _lim not in self.target_assessment.limitations:
+                            self.target_assessment.limitations.append(_lim)
+                    return
             except Exception:
                 pass
         # Check whether collected focus records exist in memory/disk that were not yet admitted to ledger
@@ -2747,6 +2798,7 @@ class AdaptiveInvestigationSession:
                 self.focus_selection,
                 self.companion_elf,
                 companion_build_id=_comp_bid_hint,
+                capture_epoch=cur_epoch,
                 force_live=True,
             )
             _allow_rcpts = bool(_id_ok)
@@ -2959,11 +3011,40 @@ class AdaptiveInvestigationSession:
                     "rejected_ids": rejected_ids,
                     "rejections": rejections,
                 }
+                _eff_ident = _tx_vident if isinstance(_tx_vident, dict) else _verified_identity
+                _fresh_n = sum(
+                    1 for _r in f_recs
+                    if not (isinstance(_r.raw_details, dict) and _r.raw_details.get("reused_from_cache"))
+                )
+                _cached_n = sum(
+                    1 for _r in f_recs
+                    if isinstance(_r.raw_details, dict) and _r.raw_details.get("reused_from_cache")
+                )
+                _tx_ids = []
+                for _r in f_recs:
+                    _tid_r = (_r.raw_details or {}).get("transaction_id") if isinstance(_r.raw_details, dict) else None
+                    if _tid_r and _tid_r not in _tx_ids:
+                        _tx_ids.append(_tid_r)
+                self.focus_application["identity_verified"] = bool(_id_ok and not _tx_rej)
+                self.focus_application["target_identity"] = dict(_eff_ident) if isinstance(_eff_ident, dict) else {}
+                self.focus_application["stale_identity_invalidated"] = bool(_tx_rej is not None)
+                if _tx_rej:
+                    self.focus_application["stale_identity_reason"] = str(_tx_rej)
+                self.focus_application["observation_breakdown"] = {
+                    "fresh": _fresh_n,
+                    "cached": _cached_n,
+                    "historical": 0,
+                }
+                self.focus_application["transaction_ids"] = _tx_ids
+                self.focus_application["receipt_ids"] = list(_issued_ids)
                 self.focus_application["provenance_trust"] = {
                     "authoritative_ids": authoritative_ids,
                     "unverified_ids": unverified_ids,
+                    "historical_unverified_ids": [],
                     "has_production_receipt": bool(focus_rcpt is not None),
                     "receipt_id": getattr(focus_rcpt, "receipt_id", None) if focus_rcpt is not None else None,
+                    "receipt_ids": list(_issued_ids),
+                    "transaction_ids": _tx_ids,
                     "tx_measured_bytes_read": tx_measured_bytes,
                     "tx_physical_read_operations": tx_measured_ops,
                     "receipt_rejection_reason": receipt_rejection_reason,

@@ -371,6 +371,29 @@ def _compose_html(title: str, comp: Dict[str, Any], res: Dict[str, Any], report:
         _ex = list(_fs.get("executed_focused_checks") or [])
         if _pl or _ex:
             _rows.append(f"<p><strong>Focused Checks:</strong> planned={len(_pl)}, executed={len(_ex)}</p>")
+        _ti = _fs.get("target_identity") or {}
+        _id_ver = _fs.get("identity_verified")
+        _stale_inv = bool(_fs.get("stale_identity_invalidated", False))
+        _ob = _fs.get("observation_breakdown") or {}
+        if _ti or _id_ver is not None or _stale_inv:
+            _id_label = "VERIFIED" if _id_ver else "UNVERIFIED"
+            _live_bid_s = str(_ti.get("live_build_id") or "UNAVAILABLE")
+            _comp_bid_s = str(_ti.get("companion_build_id") or "UNAVAILABLE")
+            _stale_html = (
+                f" · <strong>Stale Identity Invalidated:</strong> <code>{_html.escape(str(_fs.get('stale_identity_reason') or 'yes'))}</code>"
+                if _stale_inv
+                else ""
+            )
+            _rows.append(
+                f"<p><strong>Target Identity:</strong> <code>{_id_label}</code> · "
+                f"<strong>Live Build ID:</strong> <code>{_html.escape(_live_bid_s)}</code> · "
+                f"<strong>Companion Build ID:</strong> <code>{_html.escape(_comp_bid_s)}</code>{_stale_html}</p>"
+            )
+        if _ob:
+            _rows.append(
+                f"<p><strong>Observations:</strong> fresh={_ob.get('fresh', 0)}, "
+                f"cached={_ob.get('cached', 0)}, historical={_ob.get('historical', 0)}</p>"
+            )
         _la = _fs.get("ledger_admission") or {}
         _pt = _fs.get("provenance_trust") or {}
         if _la or _pt:
@@ -628,6 +651,21 @@ def export_incident_report(
             _fl.append(f"- Buffers: {', '.join(f'`{x}`' for x in _sb[:8])}")
         if _st:
             _fl.append(f"- TIDs: {', '.join(f'`{x}`' for x in _st[:8])}")
+        _ti_md = _fs_md.get("target_identity") or {}
+        _id_ver_md = _fs_md.get("identity_verified")
+        _stale_md = bool(_fs_md.get("stale_identity_invalidated", False))
+        _ob_md = _fs_md.get("observation_breakdown") or {}
+        if _ti_md or _id_ver_md is not None or _stale_md:
+            _id_lbl = "VERIFIED" if _id_ver_md else "UNVERIFIED"
+            _fl.append(
+                f"- Target Identity: `{_id_lbl}` | Live Build ID: `{_ti_md.get('live_build_id') or 'UNAVAILABLE'}` | "
+                f"Companion Build ID: `{_ti_md.get('companion_build_id') or 'UNAVAILABLE'}`"
+                + (f" | Stale Identity Invalidated: `{_fs_md.get('stale_identity_reason')}`" if _stale_md else "")
+            )
+        if _ob_md:
+            _fl.append(
+                f"- Observations: fresh={_ob_md.get('fresh', 0)}, cached={_ob_md.get('cached', 0)}, historical={_ob_md.get('historical', 0)}"
+            )
         _la = _fs_md.get("ledger_admission") or {}
         _pt = _fs_md.get("provenance_trust") or {}
         if _la or _pt:

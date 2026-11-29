@@ -2201,6 +2201,28 @@ def render_human_report(result: Dict[str, Any], report: Optional[Dict[str, Any]]
         _ep = _fs.get("capture_epoch")
         if _ep is not None:
             _fl.append(f"- capture_epoch: `{_ep}` | thread_sampling: `{_fs.get('thread_sampling_mode', 'none')}`")
+        _ti = _fs.get("target_identity") or {}
+        _id_ver = _fs.get("identity_verified")
+        _stale_inv = bool(_fs.get("stale_identity_invalidated", False))
+        _ob = _fs.get("observation_breakdown") or {}
+        if _ti or _id_ver is not None or _stale_inv:
+            _id_label = "VERIFIED" if _id_ver else "UNVERIFIED"
+            _live_bid_s = _ti.get("live_build_id") or "UNAVAILABLE"
+            _comp_bid_s = _ti.get("companion_build_id") or "UNAVAILABLE"
+            _fl.append(
+                f"- target_identity: `{_id_label}` | live_build_id=`{_live_bid_s}` | companion_build_id=`{_comp_bid_s}`"
+                + (f" | stale_invalidated=`True` ({_fs.get('stale_identity_reason')})" if _stale_inv else "")
+            )
+        if _ob:
+            _fl.append(
+                f"- observations: fresh={_ob.get('fresh', 0)}, cached={_ob.get('cached', 0)}, historical={_ob.get('historical', 0)}"
+            )
+        _tx_ids = list(_fs.get("transaction_ids") or [])
+        _rcpt_ids = list(_fs.get("receipt_ids") or [])
+        if _tx_ids or _rcpt_ids:
+            _fl.append(
+                f"- capture_binding: transactions={_tx_ids[:4]}, receipts={_rcpt_ids[:4]}"
+            )
         _la = _fs.get("ledger_admission") or {}
         _pt = _fs.get("provenance_trust") or {}
         if _la or _pt:
