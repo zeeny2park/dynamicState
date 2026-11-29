@@ -371,12 +371,29 @@ def _compose_html(title: str, comp: Dict[str, Any], res: Dict[str, Any], report:
         _ex = list(_fs.get("executed_focused_checks") or [])
         if _pl or _ex:
             _rows.append(f"<p><strong>Focused Checks:</strong> planned={len(_pl)}, executed={len(_ex)}</p>")
+        _la = _fs.get("ledger_admission") or {}
+        _pt = _fs.get("provenance_trust") or {}
+        if _la or _pt:
+            _rows.append(
+                f"<p><strong>EvidenceLedger Admission:</strong> admitted={len(_la.get('admitted_ids') or [])}, "
+                f"duplicate={len(_la.get('duplicate_ids') or [])}, rejected={len(_la.get('rejected_ids') or [])} · "
+                f"<strong>Trust:</strong> authoritative={len(_pt.get('authoritative_ids') or [])}, "
+                f"unverified={len(_pt.get('unverified_ids') or [])}</p>"
+            )
+        _cc = _fs.get("collection_cost") or {}
+        if _cc:
+            _rows.append(
+                f"<p><strong>Capture Epoch / Cost:</strong> epoch={_html.escape(str(_fs.get('capture_epoch', 1)))} · "
+                f"bytes={_cc.get('bytes_read', 0)} · physical_reads={_cc.get('physical_reads', 0)} · "
+                f"reused_reads={_cc.get('reused_reads', 0)}</p>"
+            )
         _evs = list(_fs.get("evidence_ids") or [])
         if _evs:
             _rows.append(f"<p><strong>Evidence IDs:</strong> {', '.join(f'<code>{_html.escape(str(x))}</code>' for x in _evs[:8])}</p>")
         _rels = list(_fs.get("observed_relationships") or [])
         if _rels:
-            _rows.append(f"<p><strong>Observed Relationships:</strong> {len(_rels)}</p>")
+            _rel_txt = "; ".join(f"{r.get('buffer')}->{r.get('tid')} (src={r.get('source_evidence_ids') or []})" for r in _rels[:4])
+            _rows.append(f"<p><strong>Observed Relationships:</strong> {len(_rels)} ({_html.escape(_rel_txt)})</p>")
         _unres = list(_fs.get("unresolved_buffers") or []) + list(_fs.get("unresolved_threads") or [])
         if _unres:
             _rows.append(f"<p><strong>Unresolved:</strong> {_html.escape('; '.join(str(u.get('reason') or u) for u in _unres[:4]))}</p>")
@@ -606,12 +623,27 @@ def export_incident_report(
             _fl.append(f"- Buffers: {', '.join(f'`{x}`' for x in _sb[:8])}")
         if _st:
             _fl.append(f"- TIDs: {', '.join(f'`{x}`' for x in _st[:8])}")
+        _la = _fs_md.get("ledger_admission") or {}
+        _pt = _fs_md.get("provenance_trust") or {}
+        if _la or _pt:
+            _fl.append(
+                f"- EvidenceLedger Admission: admitted={len(_la.get('admitted_ids') or [])}, "
+                f"duplicate={len(_la.get('duplicate_ids') or [])}, rejected={len(_la.get('rejected_ids') or [])} | "
+                f"Trust: authoritative={len(_pt.get('authoritative_ids') or [])}, unverified={len(_pt.get('unverified_ids') or [])}"
+            )
+        _cc = _fs_md.get("collection_cost") or {}
+        if _cc:
+            _fl.append(
+                f"- Capture Epoch / Cost: epoch={_fs_md.get('capture_epoch', 1)}, "
+                f"bytes={_cc.get('bytes_read', 0)}, physical_reads={_cc.get('physical_reads', 0)}, reused_reads={_cc.get('reused_reads', 0)}"
+            )
         _evs = list(_fs_md.get("evidence_ids") or [])
         if _evs:
             _fl.append(f"- Evidence IDs: {', '.join(f'`{x}`' for x in _evs[:8])}")
         _rels = list(_fs_md.get("observed_relationships") or [])
         if _rels:
-            _fl.append(f"- Observed Relationships: {len(_rels)}")
+            _rel_txt = "; ".join(f"{r.get('buffer')}->{r.get('tid')} (sources={r.get('source_evidence_ids') or []})" for r in _rels[:4])
+            _fl.append(f"- Observed Relationships: {len(_rels)} ({_rel_txt})")
         _unres = list(_fs_md.get("unresolved_buffers") or []) + list(_fs_md.get("unresolved_threads") or [])
         if _unres:
             _fl.append(f"- Unresolved: {len(_unres)} ({'; '.join(str(u.get('reason') or u) for u in _unres[:4])})")

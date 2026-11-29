@@ -2198,12 +2198,36 @@ def render_human_report(result: Dict[str, Any], report: Optional[Dict[str, Any]]
         _ex = list(_fs.get("executed_focused_checks") or [])
         if _pl or _ex:
             _fl.append(f"- checks: planned={len(_pl)}, executed={len(_ex)}")
+        _ep = _fs.get("capture_epoch")
+        if _ep is not None:
+            _fl.append(f"- capture_epoch: `{_ep}` | thread_sampling: `{_fs.get('thread_sampling_mode', 'none')}`")
+        _la = _fs.get("ledger_admission") or {}
+        _pt = _fs.get("provenance_trust") or {}
+        if _la or _pt:
+            _fl.append(
+                f"- ledger_admission: admitted={len(_la.get('admitted_ids') or [])}, "
+                f"duplicate={len(_la.get('duplicate_ids') or [])}, "
+                f"quarantined={len(_la.get('quarantined_ids') or [])}, "
+                f"rejected={len(_la.get('rejected_ids') or [])} | "
+                f"trust: authoritative={len(_pt.get('authoritative_ids') or [])}, "
+                f"unverified={len(_pt.get('unverified_ids') or [])}"
+            )
+        _cc = _fs.get("collection_cost") or {}
+        if _cc:
+            _fl.append(
+                f"- collection_cost: bytes={_cc.get('bytes_read', 0)}, latency_ms={_cc.get('latency_ms', 0)}, "
+                f"physical_reads={_cc.get('physical_reads', 0)}, reused_reads={_cc.get('reused_reads', 0)}"
+            )
         _evs = list(_fs.get("evidence_ids") or [])
         if _evs:
             _fl.append(f"- evidence_ids: {', '.join(f'`{x}`' for x in _evs[:8])}")
         _rels = list(_fs.get("observed_relationships") or [])
         if _rels:
-            _fl.append(f"- observed_relationships: {len(_rels)}")
+            _rel_s = ", ".join(
+                f"{r.get('buffer')}->{r.get('tid')} (sources={r.get('source_evidence_ids') or []})"
+                for r in _rels[:4]
+            )
+            _fl.append(f"- observed_relationships: {len(_rels)} ({_rel_s})")
         _unres = list(_fs.get("unresolved_buffers") or []) + list(_fs.get("unresolved_threads") or [])
         if _unres:
             _fl.append(f"- unresolved: {len(_unres)} ({'; '.join(str(u.get('reason') or u) for u in _unres[:4])})")

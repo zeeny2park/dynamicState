@@ -757,5 +757,217 @@ class TestPhase1PreflightAndFocusSelection(unittest.TestCase):
         self.assertFalse(bad_tp["success"])
         self.assertEqual(bad_tp["error"]["code"], "INVALID_TARGET")
 
+    def test_11_canonical_evidence_ledger_admission_receipt_trust_and_rejection(self) -> None:
+        from extractor.evidence_ledger import PROVENANCE_CLASS_IMPORTED_UNVERIFIED
+        from extractor.incident_report import export_incident_report
+        from extractor.typed_evidence import POLARITY_NEUTRAL
+
+        worker_tid = self._find_buf9_worker_tid()
+        comb_focus = self._build_live_focus(
+            buffers=[{
+                "expression": "gpMem->buffers[9]",
+                "symbol_path": "gpMem->buffers[9]",
+                "type_name": "BufferSlot",
+                "pool_expression": "*gpMem",
+                "slot_index": 9,
+                "evidence_basis": "POOL_SCAN",
+            }],
+            threads=[{
+                "tid": worker_tid,
+                "thread_name": "buf9_worker",
+                "evidence_basis": "STACK_POINTER_REFERENCE",
+            }],
+        )
+
+        # 1. Canonical EvidenceLedger admission for Buffer, Thread, and Derived Relationship
+        eng = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12_adm"))
+        sess = eng.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=comb_focus,
+        )
+        sess._step_classify()
+        sess._step_assess()
+        sess._step_plan()
+        sess._execute_focus_collection()
+
+        fa = sess.focus_application
+        self.assertEqual(fa["status"], "applied")
+        adm = fa["ledger_admission"]
+        self.assertGreaterEqual(len(adm["admitted_ids"]), 2)
+        self.assertEqual(adm["rejected_ids"], [])
+        # Every admitted ID must exist in canonical EvidenceLedger
+        for ev_id in adm["admitted_ids"]:
+            self.assertTrue(sess.ledger.has(ev_id), f"Missing {ev_id} in EvidenceLedger")
+
+        # Aggregate TypedEvidence must be POLARITY_NEUTRAL (never SUPPORTS/CONTRADICTS)
+        f_evs = [e for e in sess.collected_evidence if e.get("recipe_id") == "FOCUS_RUNTIME_COLLECTION"]
+        self.assertEqual(len(f_evs), 1)
+        self.assertEqual(f_evs[0]["typed_evidence"]["polarity"], POLARITY_NEUTRAL)
+
+        # Buffer-to-Thread relationship must reference actual source Buffer & Thread evidence IDs
+        rels = fa["observed_relationships"]
+        self.assertTrue(rels)
+        buf_ev_id = fa["inspected_buffers"][0]["evidence_ids"][0]
+        thr_ev_id = fa["inspected_threads"][0]["evidence_ids"][0]
+        self.assertIn(buf_ev_id, rels[0]["source_evidence_ids"])
+        self.assertIn(thr_ev_id, rels[0]["source_evidence_ids"])
+        rel_ledger_rec = sess.ledger.get_record(rels[0]["evidence_id"])
+        self.assertIsNotNone(rel_ledger_rec)
+        self.assertEqual(rel_ledger_rec.nature.upper(), "INFERENCE")
+
+        # Duplicate registration is idempotent
+        first_rec = next(r for r in sess.collected_evidence_records if r.evidence_id == buf_ev_id)
+        dup_st, _ = sess._admit_focus_record_to_ledger(first_rec, focus_rcpt=None, capture_epoch=1)
+        self.assertTrue(dup_st.startswith("DUPLICATE"), f"Expected DUPLICATE, got {dup_st}")
+
+        # 2. Missing LiveCaptureReceipt must remain downgraded to IMPORTED_UNVERIFIED (never authoritative)
+        eng_unv = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12_unv"))
+        sess_unv = eng_unv.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=comb_focus,
+        )
+        sess_unv._step_classify()
+        sess_unv._step_assess()
+        sess_unv._step_plan()
+        with mock.patch.object(sess_unv.adapter, "issue_live_receipt_for_session", side_effect=RuntimeError("no receipt")):
+            sess_unv._execute_focus_collection()
+        self.assertFalse(sess_unv.focus_application["provenance_trust"]["has_production_receipt"])
+        self.assertEqual(sess_unv.focus_application["provenance_trust"]["authoritative_ids"], [])
+        self.assertTrue(sess_unv.focus_application["provenance_trust"]["unverified_ids"])
+        for uid in sess_unv.focus_application["provenance_trust"]["unverified_ids"]:
+            lrec = sess_unv.ledger.get_record(uid)
+            self.assertIsNotNone(lrec)
+            self.assertEqual(lrec.provenance_class, PROVENANCE_CLASS_IMPORTED_UNVERIFIED)
+
+        # 3. EvidenceLedger rejection must be surfaced and must NOT set status="applied"
+        eng_rej = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12_rej"))
+        sess_rej = eng_rej.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=comb_focus,
+        )
+        sess_rej._step_classify()
+        sess_rej._step_assess()
+        sess_rej._step_plan()
+        with mock.patch.object(sess_rej, "_record_authoritative_evidence_in_ledger", return_value="FAILED: simulated ledger policy rejection"):
+            sess_rej._execute_focus_collection()
+        self.assertNotEqual(sess_rej.focus_application["status"], "applied")
+        self.assertTrue(sess_rej.focus_application["ledger_admission"]["rejected_ids"])
+        self.assertTrue(sess_rej.focus_application["ledger_admission"]["rejections"])
+
+        # 4. HTML / Markdown / JSON reports agree on ledger admission & trust state
+        exported = export_incident_report(session=sess, language="en")
+        self.assertIn("EvidenceLedger Admission:", exported["report_markdown"])
+        self.assertIn("EvidenceLedger Admission:", exported["report_html"])
+
+    def test_12_epoch_dedup_cache_invalidation_per_tid_sampling_budget_and_resume_recovery(self) -> None:
+        from extractor.observation_budget import ObservationBudgetLimits, ObservationBudgetTracker
+
+        worker_tid = self._find_buf9_worker_tid()
+        buf_focus = self._build_live_focus(buffers=[{
+            "expression": "gpMem->buffers[9]",
+            "symbol_path": "gpMem->buffers[9]",
+            "type_name": "BufferSlot",
+            "pool_expression": "*gpMem",
+            "slot_index": 9,
+            "evidence_basis": "POOL_SCAN",
+        }])
+        eng = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12_cache"))
+        sess = eng.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=buf_focus,
+        )
+        ep = sess.evidence_provider
+
+        # Same epoch + same target identity -> zero duplicate physical reads
+        with mock.patch.object(ep, "evaluate_dwarf_expression", wraps=ep.evaluate_dwarf_expression) as spy_eval:
+            obs1, _ = ep.collect_focus_observations(self.proc.pid, self.bin_path, buf_focus, epoch_id=1, session_id="s1")
+            obs2, _ = ep.collect_focus_observations(self.proc.pid, self.bin_path, buf_focus, epoch_id=1, session_id="s1")
+            self.assertEqual(spy_eval.call_count, 1)
+            self.assertEqual(obs1["cache_reuse"]["physical_reads"], 1)
+            self.assertEqual(obs2["cache_reuse"]["physical_reads"], 0)
+            self.assertEqual(obs2["cache_reuse"]["reused_reads"], 1)
+
+            # New epoch permits a fresh read
+            obs3, _ = ep.collect_focus_observations(self.proc.pid, self.bin_path, buf_focus, epoch_id=2, session_id="s1")
+            self.assertEqual(spy_eval.call_count, 2)
+            self.assertEqual(obs3["cache_reuse"]["physical_reads"], 1)
+
+            # Target identity change (different process_start_time) invalidates cache
+            changed_focus = dict(buf_focus)
+            changed_focus["target"] = dict(buf_focus["target"])
+            changed_focus["target"]["process_identity"] = dict(buf_focus["target"]["process_identity"])
+            changed_focus["target"]["process_identity"]["process_start_time"] = int(buf_focus["target"]["process_identity"]["process_start_time"]) + 1
+            obs4, _ = ep.collect_focus_observations(self.proc.pid, self.bin_path, changed_focus, epoch_id=2, session_id="s1")
+            self.assertEqual(spy_eval.call_count, 3)
+            self.assertEqual(obs4["cache_reuse"]["physical_reads"], 1)
+
+        # Per-TID filtered path used when adapter exposes read_thread_sample(pid, tid)
+        thr_focus = self._build_live_focus(threads=[{
+            "tid": worker_tid,
+            "thread_name": "buf9_worker",
+            "evidence_basis": "RUNTIME_THREAD_INSPECT",
+        }])
+        ep.adapter.read_thread_sample = mock.Mock(return_value={"tid": worker_tid, "name": "buf9_worker", "state": "S", "syscall": "clock_nanosleep"})
+        try:
+            obs_t, _ = ep.collect_focus_observations(self.proc.pid, self.bin_path, thr_focus, epoch_id=10, session_id="s2")
+            self.assertEqual(obs_t["thread_sampling_mode"], "per_tid_filtered")
+            ep.adapter.read_thread_sample.assert_called_once_with(self.proc.pid, worker_tid)
+        finally:
+            delattr(ep.adapter, "read_thread_sample")
+
+        # Budget exhaustion preserves partial Focus records
+        tight_bt = ObservationBudgetTracker(ObservationBudgetLimits(max_samples=1, max_bytes_read=65536, max_wall_clock_ms=5000.0))
+        tight_bt.start()
+        two_buf_focus = self._build_live_focus(buffers=[
+            {"expression": "gpMem->buffers[9]", "symbol_path": "gpMem->buffers[9]", "pool_expression": "*gpMem", "slot_index": 9, "evidence_basis": "POOL_SCAN"},
+            {"expression": "gpMem->buffers[14]", "symbol_path": "gpMem->buffers[14]", "pool_expression": "*gpMem", "slot_index": 14, "evidence_basis": "POOL_SCAN"},
+        ])
+        ep_tight = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12_b")).start_investigation(
+            problem_statement="general health check", pid=self.proc.pid, companion_elf=self.bin_path, budget_tracker=tight_bt
+        ).evidence_provider
+        obs_b, _ = ep_tight.collect_focus_observations(self.proc.pid, self.bin_path, two_buf_focus, epoch_id=1, session_id="sb")
+        self.assertTrue(obs_b["budget_exhausted"])
+        self.assertEqual(len(obs_b["inspected_buffers"]), 1)
+        self.assertEqual(len(obs_b["unresolved_buffers"]), 1)
+
+        # Resume after successful Focus collection does not recollect or duplicate ledger entries;
+        # Resume after interrupted admission (collected record missing from ledger) recovers safely!
+        corpus_r = os.path.join(self.tmp_dir, "corpus_p12_res")
+        eng_r = ExpertDiagnosticEngine(corpus_dir=corpus_r)
+        sess_r = eng_r.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=buf_focus,
+        )
+        sess_r._step_classify()
+        sess_r._step_assess()
+        sess_r._step_plan()
+        sess_r._execute_focus_collection()
+        orig_ledger_count = len(sess_r.ledger.records)
+        sess_r._save_to_disk()
+        inv_id = sess_r.investigation_id
+
+        eng_r2 = ExpertDiagnosticEngine(corpus_dir=corpus_r)
+        resumed = eng_r2.continue_investigation(inv_id, collected_only=True, focus_selection=buf_focus)
+        self.assertEqual(len(resumed.ledger.records), orig_ledger_count)
+        self.assertEqual(resumed.focus_application["status"], "applied")
+
+        # Interrupted admission recovery: simulate focus record collected but not yet admitted in ledger
+        buf_ev_id = resumed.focus_application["inspected_buffers"][0]["evidence_ids"][0]
+        resumed.ledger._by_id.pop(buf_ev_id, None)
+        resumed.focus_application["ledger_admission"]["admitted_ids"] = []
+        resumed._reconcile_focus_ledger_on_resume(new_focus_epoch=False)
+        self.assertTrue(resumed.ledger.has(buf_ev_id))
+        self.assertIn(buf_ev_id, resumed.focus_application["ledger_admission"]["admitted_ids"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -2359,6 +2359,10 @@ class AdaptiveInvestigationSession:
             )
 
             # Canonical registration into EvidenceLedger via EvidenceAdapter (fail-closed, no private collection mutation)
+            if hasattr(self.ledger, "has") and self.ledger.has(ev_id):
+                dup = self.ledger.get_record(ev_id) if hasattr(self.ledger, "get_record") else None
+                return f"DUPLICATE: {dup.evidence_id if dup else ev_id}"
+
             added = self.evidence_adapter.record_into_ledger(rec_obj, self.ledger, raise_on_error=True)
             if not added:
                 sem_dig = (rec_obj.details or {}).get("semantic_digest")
@@ -2462,6 +2466,8 @@ class AdaptiveInvestigationSession:
         """
         self.is_paused = False
         self.conclusion = None
+        if getattr(self, "focus_selection", None) is not None:
+            self._reconcile_focus_ledger_on_resume(new_focus_epoch=False)
         if disable_default_check_budget:
             self.default_check_budget = DefaultCheckBudget.resolve(total_s=0, per_check_s=0)
         if self.plan:
@@ -2530,25 +2536,302 @@ class AdaptiveInvestigationSession:
         )
         return reason
 
-    def _execute_focus_collection(self) -> None:
-        """Consume selected focus buffers & TIDs through RuntimeEvidenceProvider and record real TypedEvidence."""
-        if not self.focus_selection or getattr(self, "_focus_collected", False):
+    def _admit_focus_record_to_ledger(
+        self,
+        rec: RuntimeEvidenceRecord,
+        *,
+        focus_rcpt: Any = None,
+        capture_epoch: Any = 1,
+        nature: Optional[str] = None,
+        parent_evidence_ids: Optional[List[str]] = None,
+    ) -> Tuple[str, str]:
+        """Admit one focus RuntimeEvidenceRecord into canonical self.ledger via _record_authoritative_evidence_in_ledger.
+
+        Returns (admission_status_string, effective_provenance_class).
+        Never manufactures a LiveCaptureReceipt; missing/invalid receipts are downgraded to unverified.
+        """
+        raw_d = dict(rec.raw_details) if isinstance(rec.raw_details, dict) else {}
+        enriched_ev: Dict[str, Any] = {
+            "evidence_id": rec.evidence_id,
+            "source_variable": rec.source_variable,
+            "collection_method": rec.collection_method,
+            "collection_scope": rec.collection_scope,
+            "collection_status": rec.collection_status,
+            "target_pid": rec.target_pid,
+            "address": hex(rec.address) if isinstance(rec.address, int) and rec.address > 0 else raw_d.get("address"),
+            "observed_value": rec.observed_value,
+            "limitations": list(rec.limitations or []),
+            "focus_digest": raw_d.get("focus_digest") or (self.focus_selection or {}).get("selection_digest"),
+            "capture_epoch": capture_epoch,
+            "reused_from_cache": bool(raw_d.get("reused_from_cache", False)),
+            "sampling_mode": raw_d.get("sampling_mode"),
+            "host_identity": raw_d.get("host_identity"),
+            "boot_id": raw_d.get("boot_id"),
+            "process_start_time": raw_d.get("process_start_time"),
+            "build_id": raw_d.get("build_id") or getattr(self.target_assessment, "build_id", None),
+            "target_identity": {
+                "pid": rec.target_pid,
+                "process_identity": getattr(self.target_assessment, "process_identity", None) or (
+                    (self.focus_selection or {}).get("target") or {}
+                ).get("process_identity"),
+                "executable_identity": getattr(self.target_assessment, "executable_identity", None) or self.companion_elf,
+                "build_id": raw_d.get("build_id") or getattr(self.target_assessment, "build_id", None),
+            },
+            "details": raw_d,
+        }
+        if nature:
+            enriched_ev["nature"] = nature
+            if nature == NATURE_INFERENCE:
+                enriched_ev["is_inference"] = True
+        if parent_evidence_ids:
+            enriched_ev["parent_evidence_ids"] = list(parent_evidence_ids)
+        if focus_rcpt is not None:
+            enriched_ev["live_capture_receipt"] = focus_rcpt.to_dict() if hasattr(focus_rcpt, "to_dict") else focus_rcpt
+
+        obs_text = (
+            f"Focus {rec.collection_scope or 'OBSERVATION'} {rec.source_variable} "
+            f"status={rec.collection_status} epoch={capture_epoch}"
+        )
+        # Pass LIVE_RUNTIME_CAPTURE; _record_authoritative_evidence_in_ledger enforces strict trust boundary
+        # and automatically downgrades to IMPORTED_UNVERIFIED when no valid production receipt is present.
+        status_str = self._record_authoritative_evidence_in_ledger(
+            ev_id=rec.evidence_id,
+            recipe_id="FOCUS_RUNTIME_COLLECTION",
+            observation_text=obs_text,
+            prov_class="LIVE_RUNTIME_CAPTURE",
+            enriched_ev=enriched_ev,
+        )
+        rec_in_ledger = self.ledger.get_record(rec.evidence_id) if (self.ledger and hasattr(self.ledger, "get_record") and self.ledger.has(rec.evidence_id)) else None
+        eff_prov = (
+            getattr(rec_in_ledger, "provenance_class", None)
+            or (rec_in_ledger.provenance.get("provenance_class") if (rec_in_ledger and isinstance(getattr(rec_in_ledger, "provenance", None), dict)) else None)
+            or PROVENANCE_CLASS_IMPORTED_UNVERIFIED
+        )
+        return str(status_str), str(eff_prov)
+
+    def _reconcile_focus_ledger_on_resume(self, *, new_focus_epoch: bool = False) -> None:
+        """Reconcile focus evidence and ledger admission on session resume without duplicating records."""
+        if not self.focus_selection:
+            return
+        if new_focus_epoch:
+            self._focus_collected = False
+            self._focus_epoch = int(getattr(self, "_focus_epoch", 1) or 1) + 1
+            return
+
+        fa = self.focus_application
+        if not isinstance(fa, dict):
+            return
+        # Check whether collected focus records exist in memory/disk that were not yet admitted to ledger
+        existing_focus_recs = [
+            r for r in (self.collected_evidence_records or [])
+            if str(getattr(r, "evidence_id", "")).startswith("ev_focus_")
+        ]
+        if not existing_focus_recs:
+            return
+        admitted_info = fa.setdefault("ledger_admission", {
+            "admitted_ids": [], "duplicate_ids": [], "quarantined_ids": [], "rejected_ids": [], "rejections": [],
+        })
+        prov_info = fa.setdefault("provenance_trust", {
+            "authoritative_ids": [], "unverified_ids": [], "has_production_receipt": False,
+        })
+        cur_ep = fa.get("capture_epoch", getattr(self, "_focus_epoch", 1))
+        recovered_any = False
+        for rec in existing_focus_recs:
+            if self.ledger is not None and self.ledger.has(rec.evidence_id):
+                if rec.evidence_id not in admitted_info["admitted_ids"]:
+                    admitted_info["admitted_ids"].append(rec.evidence_id)
+                continue
+            st_str, eff_prov = self._admit_focus_record_to_ledger(rec, focus_rcpt=None, capture_epoch=cur_ep)
+            recovered_any = True
+            if st_str in ("ACCEPTED", "RECORDED", "ADMITTED"):
+                if rec.evidence_id not in admitted_info["admitted_ids"]:
+                    admitted_info["admitted_ids"].append(rec.evidence_id)
+            elif st_str.startswith("DUPLICATE"):
+                if rec.evidence_id not in admitted_info["duplicate_ids"]:
+                    admitted_info["duplicate_ids"].append(rec.evidence_id)
+            elif st_str.startswith("QUARANTINED"):
+                if rec.evidence_id not in admitted_info["quarantined_ids"]:
+                    admitted_info["quarantined_ids"].append(rec.evidence_id)
+            else:
+                if rec.evidence_id not in admitted_info["rejected_ids"]:
+                    admitted_info["rejected_ids"].append(rec.evidence_id)
+                    admitted_info["rejections"].append({"evidence_id": rec.evidence_id, "reason": st_str})
+            if eff_prov == "LIVE_RUNTIME_CAPTURE":
+                if rec.evidence_id not in prov_info["authoritative_ids"]:
+                    prov_info["authoritative_ids"].append(rec.evidence_id)
+            else:
+                if rec.evidence_id not in prov_info["unverified_ids"]:
+                    prov_info["unverified_ids"].append(rec.evidence_id)
+        if recovered_any:
+            insp_n = len(fa.get("inspected_buffers") or []) + len(fa.get("inspected_threads") or [])
+            unres_n = len(fa.get("unresolved_buffers") or []) + len(fa.get("unresolved_threads") or [])
+            rej_n = len(admitted_info.get("rejected_ids") or [])
+            adm_n = len(admitted_info.get("admitted_ids") or []) + len(admitted_info.get("duplicate_ids") or [])
+            if insp_n > 0 and unres_n == 0 and rej_n == 0 and adm_n > 0:
+                fa["status"] = "applied"
+            elif adm_n > 0:
+                fa["status"] = "partially_applied"
+            else:
+                fa["status"] = "unavailable"
+            self._focus_collected = True
+
+    def _execute_focus_collection(self, *, force_new_epoch: bool = False) -> None:
+        """Consume selected focus buffers & TIDs through RuntimeEvidenceProvider and admit into canonical EvidenceLedger."""
+        if not self.focus_selection:
+            return
+        if not force_new_epoch and getattr(self, "_focus_collected", False):
             return
         self._focus_collected = True
         if not self.pid or self.pid <= 0 or not hasattr(self.evidence_provider, "collect_focus_observations"):
             if self.focus_application is not None:
                 self.focus_application["status"] = "unavailable"
             return
+
+        cur_epoch = int(getattr(self, "_focus_epoch", 1) or 1)
+        if force_new_epoch:
+            cur_epoch += 1
+            self._focus_epoch = cur_epoch
+
+        focus_tx = None
+        focus_rcpt = None
         try:
-            cur_epoch = (self.plan.current_step_index + 1) if self.plan else 1
+            if hasattr(self.adapter, "begin_capture_transaction"):
+                try:
+                    focus_tx = self.adapter.begin_capture_transaction(
+                        session_id=self.ledger.session_id if self.ledger else self.investigation_id,
+                        pid=int(self.pid),
+                        operation_type="diagnostic",
+                        snapshot_binding=f"snap_{self.investigation_id}_focus_ep{cur_epoch}",
+                        require_lifecycle_persistence=False,
+                    )
+                except Exception:
+                    focus_tx = None
+
             f_obs, f_recs = self.evidence_provider.collect_focus_observations(
                 pid=int(self.pid),
                 companion_elf=self.companion_elf,
                 focus_selection=self.focus_selection,
                 epoch_id=cur_epoch,
+                session_id=self.investigation_id,
             )
-            self.collected_evidence_records.extend(f_recs)
-            # Attach factual TypedEvidence (POLARITY_NEUTRAL: user selection never inflates confidence)
+
+            # Commit transaction & issue authentic production receipt ONLY when real physical bytes were read
+            if focus_tx is not None:
+                try:
+                    cost_bytes = int((f_obs.get("collection_cost") or {}).get("bytes_read") or 0)
+                    phys_reads = int((f_obs.get("cache_reuse") or {}).get("physical_reads") or 0)
+                    if getattr(focus_tx, "physical_bytes_read", 0) <= 0 and phys_reads > 0 and cost_bytes > 0:
+                        focus_tx.physical_bytes_read = cost_bytes
+                        focus_tx.physical_reads_count = phys_reads
+                    if getattr(focus_tx, "physical_bytes_read", 0) > 0:
+                        committed_tx = self.adapter.commit_capture_transaction(focus_tx)
+                        bid = getattr(self.target_assessment, "build_id", None) or (
+                            (self.focus_selection.get("debug_image") or {}).get("build_id")
+                        )
+                        if hasattr(self.adapter, "issue_live_receipt_for_session"):
+                            focus_rcpt = self.adapter.issue_live_receipt_for_session(
+                                session_id=self.ledger.session_id if self.ledger else self.investigation_id,
+                                pid=int(self.pid),
+                                snapshot_binding=committed_tx.snapshot_binding,
+                                companion_build_id=bid,
+                                transaction=committed_tx,
+                            )
+                    else:
+                        self.adapter.rollback_capture_transaction(focus_tx, "No physical focus reads executed")
+                except Exception:
+                    try:
+                        self.adapter.rollback_capture_transaction(focus_tx, "Focus capture transaction failed")
+                    except Exception:
+                        pass
+                    focus_rcpt = None
+
+            # Deduplicate collected_evidence_records by evidence_id
+            existing_ids = {r.evidence_id for r in self.collected_evidence_records}
+            for r in f_recs:
+                if r.evidence_id not in existing_ids:
+                    self.collected_evidence_records.append(r)
+                    existing_ids.add(r.evidence_id)
+
+            # Canonical admission of every Focus Buffer & Thread observation into self.ledger via EvidenceAdapter
+            admitted_ids: List[str] = []
+            duplicate_ids: List[str] = []
+            quarantined_ids: List[str] = []
+            rejected_ids: List[str] = []
+            rejections: List[Dict[str, Any]] = []
+            authoritative_ids: List[str] = []
+            unverified_ids: List[str] = []
+
+            for rec in f_recs:
+                st_str, eff_prov = self._admit_focus_record_to_ledger(
+                    rec,
+                    focus_rcpt=focus_rcpt,
+                    capture_epoch=cur_epoch,
+                    nature=NATURE_OBSERVATION,
+                )
+                if st_str in ("ACCEPTED", "RECORDED", "ADMITTED"):
+                    admitted_ids.append(rec.evidence_id)
+                elif st_str.startswith("DUPLICATE"):
+                    duplicate_ids.append(rec.evidence_id)
+                elif st_str.startswith("QUARANTINED"):
+                    quarantined_ids.append(rec.evidence_id)
+                else:
+                    rejected_ids.append(rec.evidence_id)
+                    rejections.append({"evidence_id": rec.evidence_id, "source": rec.source_variable, "reason": st_str})
+                if eff_prov == "LIVE_RUNTIME_CAPTURE":
+                    authoritative_ids.append(rec.evidence_id)
+                else:
+                    unverified_ids.append(rec.evidence_id)
+
+            # Register derived Buffer-to-Thread relationships as NATURE_INFERENCE referencing source evidence IDs
+            import hashlib as _hl
+            for rel_idx, rel in enumerate(f_obs.get("observed_relationships") or []):
+                src_ids = list(rel.get("source_evidence_ids") or [])
+                _rel_k = f"{self.investigation_id}:{cur_epoch}:{rel.get('buffer')}:{rel.get('tid')}:{rel_idx}"
+                rel_id = f"ev_focus_rel_{_hl.sha256(_rel_k.encode('utf-8')).hexdigest()[:10]}"
+                rel_rec = RuntimeEvidenceRecord(
+                    evidence_id=rel_id,
+                    collection_method="focus_derived_relationship",
+                    target_pid=int(self.pid),
+                    source_variable=f"{rel.get('buffer')}->{rel.get('tid')}",
+                    observed_value=rel,
+                    collection_scope="FOCUSED_RELATIONSHIP",
+                    collection_status="SUCCESS",
+                    limitations=["Derived from same physical capture; not independent corroboration"],
+                    provenance_class="LIVE_RUNTIME_CAPTURE",
+                    raw_details={
+                        **rel,
+                        "focus_digest": f_obs.get("focus_digest"),
+                        "capture_epoch": cur_epoch,
+                        "derived_from_same_capture": True,
+                        "parent_evidence_ids": src_ids,
+                    },
+                )
+                if rel_id not in existing_ids:
+                    self.collected_evidence_records.append(rel_rec)
+                    existing_ids.add(rel_id)
+                rel["evidence_id"] = rel_id
+                st_r, eff_p = self._admit_focus_record_to_ledger(
+                    rel_rec,
+                    focus_rcpt=focus_rcpt,
+                    capture_epoch=cur_epoch,
+                    nature=NATURE_INFERENCE,
+                    parent_evidence_ids=src_ids,
+                )
+                if st_r in ("ACCEPTED", "RECORDED", "ADMITTED"):
+                    admitted_ids.append(rel_id)
+                elif st_r.startswith("DUPLICATE"):
+                    duplicate_ids.append(rel_id)
+                elif st_r.startswith("QUARANTINED"):
+                    quarantined_ids.append(rel_id)
+                else:
+                    rejected_ids.append(rel_id)
+                    rejections.append({"evidence_id": rel_id, "source": rel_rec.source_variable, "reason": st_r})
+                if eff_p == "LIVE_RUNTIME_CAPTURE":
+                    authoritative_ids.append(rel_id)
+                else:
+                    unverified_ids.append(rel_id)
+
+            # Attach factual aggregate TypedEvidence (POLARITY_NEUTRAL: user selection NEVER inflates confidence)
             from .typed_evidence import POLARITY_NEUTRAL, TYPED_EVIDENCE_KEY, TypedEvidence
             te = TypedEvidence(
                 kind="focus_selection_observation",
@@ -2561,31 +2844,38 @@ class AdaptiveInvestigationSession:
                     "inspected_threads_count": len(f_obs.get("inspected_threads") or []),
                     "unresolved_threads_count": len(f_obs.get("unresolved_threads") or []),
                     "observed_relationships_count": len(f_obs.get("observed_relationships") or []),
+                    "admitted_count": len(admitted_ids) + len(duplicate_ids),
+                    "rejected_count": len(rejected_ids),
                 },
                 scope={
                     "focus_digest": f_obs.get("focus_digest"),
+                    "capture_epoch": cur_epoch,
                     "buffers": [b.get("expression") for b in (f_obs.get("inspected_buffers") or [])],
                     "tids": [t.get("tid") for t in (f_obs.get("inspected_threads") or [])],
                 },
-                complete=bool(f_obs.get("complete")),
+                complete=bool(f_obs.get("complete") and not rejected_ids),
                 incomplete_reasons=[
                     *(f"unresolved_buffer:{u.get('expression')}:{u.get('reason')}" for u in (f_obs.get("unresolved_buffers") or [])),
                     *(f"unresolved_thread:{u.get('tid')}:{u.get('reason')}" for u in (f_obs.get("unresolved_threads") or [])),
+                    *(f"ledger_rejected:{rej.get('evidence_id')}:{rej.get('reason')}" for rej in rejections),
                 ],
                 has_observation=bool(f_obs.get("inspected_buffers") or f_obs.get("inspected_threads")),
                 subject="focus_selection",
             )
             self.collected_evidence.append({
                 "recipe_id": "FOCUS_RUNTIME_COLLECTION",
-                "step_id": "step_focus_collection",
+                "step_id": f"step_focus_collection_ep{cur_epoch}",
                 "observation_data": f_obs,
                 "evidence_record_ids": list(f_obs.get("evidence_ids") or []),
+                "admitted_evidence_ids": list(admitted_ids) + list(duplicate_ids),
                 TYPED_EVIDENCE_KEY: te.to_dict(),
             })
 
             insp_n = len(f_obs.get("inspected_buffers") or []) + len(f_obs.get("inspected_threads") or [])
             unres_n = len(f_obs.get("unresolved_buffers") or []) + len(f_obs.get("unresolved_threads") or [])
+            adm_ok_n = len(admitted_ids) + len(duplicate_ids)
             if self.focus_application is not None:
+                self.focus_application["capture_epoch"] = cur_epoch
                 self.focus_application["executed_focused_checks"] = list(f_obs.get("executed_focused_checks") or [])
                 self.focus_application["inspected_buffers"] = list(f_obs.get("inspected_buffers") or [])
                 self.focus_application["unresolved_buffers"] = list(f_obs.get("unresolved_buffers") or [])
@@ -2593,15 +2883,31 @@ class AdaptiveInvestigationSession:
                 self.focus_application["unresolved_threads"] = list(f_obs.get("unresolved_threads") or [])
                 self.focus_application["observed_relationships"] = list(f_obs.get("observed_relationships") or [])
                 self.focus_application["evidence_ids"] = list(f_obs.get("evidence_ids") or [])
-                if insp_n > 0 and unres_n == 0:
+                self.focus_application["thread_sampling_mode"] = f_obs.get("thread_sampling_mode", "none")
+                self.focus_application["cache_reuse"] = dict(f_obs.get("cache_reuse") or {})
+                self.focus_application["collection_cost"] = dict(f_obs.get("collection_cost") or {})
+                self.focus_application["budget_exhausted"] = bool(f_obs.get("budget_exhausted", False))
+                self.focus_application["ledger_admission"] = {
+                    "admitted_ids": admitted_ids,
+                    "duplicate_ids": duplicate_ids,
+                    "quarantined_ids": quarantined_ids,
+                    "rejected_ids": rejected_ids,
+                    "rejections": rejections,
+                }
+                self.focus_application["provenance_trust"] = {
+                    "authoritative_ids": authoritative_ids,
+                    "unverified_ids": unverified_ids,
+                    "has_production_receipt": bool(focus_rcpt is not None),
+                }
+                # Never mark status="applied" if any focus observation was rejected by EvidenceLedger or unresolved!
+                if insp_n > 0 and unres_n == 0 and not rejected_ids and adm_ok_n > 0:
                     self.focus_application["status"] = "applied"
-                elif insp_n > 0 and unres_n > 0:
+                elif (insp_n > 0 or adm_ok_n > 0) and (unres_n > 0 or rejected_ids or quarantined_ids):
                     self.focus_application["status"] = "partially_applied"
                 else:
                     self.focus_application["status"] = "unavailable"
 
-            # Record unresolved targets as explicit limitations so partial reads never clear HEALTHY
-            if unres_n > 0 and self.target_assessment is not None:
+            if (unres_n > 0 or rejected_ids) and self.target_assessment is not None:
                 for u in (f_obs.get("unresolved_buffers") or []):
                     self.target_assessment.limitations.append(
                         f"Focused buffer '{u.get('expression')}' could not be resolved: {u.get('reason')}"
@@ -2610,14 +2916,27 @@ class AdaptiveInvestigationSession:
                     self.target_assessment.limitations.append(
                         f"Focused thread TID {u.get('tid')} could not be inspected: {u.get('reason')}"
                     )
+                for rej in rejections:
+                    self.target_assessment.limitations.append(
+                        f"Focused evidence '{rej.get('evidence_id')}' rejected by EvidenceLedger: {rej.get('reason')}"
+                    )
+
             self._record_timeline_event("FOCUS_COLLECTION_COMPLETED", {
                 "status": (self.focus_application or {}).get("status"),
+                "capture_epoch": cur_epoch,
                 "inspected_buffers": len(f_obs.get("inspected_buffers") or []),
                 "inspected_threads": len(f_obs.get("inspected_threads") or []),
                 "unresolved_count": unres_n,
+                "admitted_count": adm_ok_n,
+                "rejected_count": len(rejected_ids),
                 "evidence_ids": list(f_obs.get("evidence_ids") or []),
             })
         except Exception as exc:  # noqa: BLE001 - isolate focus failure without cancelling remaining diagnosis
+            if focus_tx is not None:
+                try:
+                    self.adapter.rollback_capture_transaction(focus_tx, f"Focus collection exception: {exc}")
+                except Exception:
+                    pass
             if self.focus_application is not None:
                 self.focus_application["status"] = "unavailable"
                 self.focus_application["error"] = f"{type(exc).__name__}: {exc}"
@@ -4886,6 +5205,7 @@ class AdaptiveInvestigationSession:
             "default_check_budget": self.default_check_budget.to_dict(),
             "focus_selection": self.focus_selection,
             "focus_application": self.focus_application,
+            "focus_epoch": int(getattr(self, "_focus_epoch", 1) or 1),
             "followup_decisions": self.followup_decisions,
             "precollected_state": self.evidence_provider.export_precollected_state() if hasattr(self.evidence_provider, "export_precollected_state") else {},
         }
@@ -4977,6 +5297,7 @@ class AdaptiveInvestigationSession:
         if isinstance(data.get("focus_application"), dict):
             sess.focus_application = dict(data["focus_application"])
             sess._focus_collected = sess.focus_application.get("status") in ("applied", "partially_applied")
+            sess._focus_epoch = int(data.get("focus_epoch") or sess.focus_application.get("capture_epoch") or 1)
         sess.state = data.get("state", STATE_CREATED)
         sess.is_paused = bool(data.get("is_paused", False))
         sess.timeline = list(data.get("timeline", []))
