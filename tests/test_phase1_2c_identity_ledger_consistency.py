@@ -564,7 +564,10 @@ class TestPhase12CIdentityLedgerConsistency(unittest.TestCase):
         }
         migrated = migrate_target_identity(legacy)
         self.assertEqual(migrated["schema_version"], CANONICAL_TARGET_IDENTITY_SCHEMA_VERSION)
-        self.assertEqual(migrated["live_build_id"], "abcdef0123456789")
+        # P0-1: ambiguous legacy build_id must NEVER be promoted into live_build_id
+        self.assertIsNone(migrated["live_build_id"])
+        self.assertEqual(migrated["legacy_unverified_build_id"], "abcdef0123456789")
+        self.assertTrue(migrated["legacy_identity_migrated"])
         self.assertIsNone(migrated["companion_build_id"])
         self.assertIsNone(migrated["selection_build_id"])
         self.assertEqual(migrated["executable_path"], "/usr/bin/app")
@@ -574,35 +577,73 @@ class TestPhase12CIdentityLedgerConsistency(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_12_new_capture_epoch_after_stale_resume_preserves_history_and_issues_fresh_receipt(self) -> None:
+        # P0-3: Full Capture Epoch Lifecycle with REAL target change:
+        # Epoch 1 (proc1) -> persist -> target changes (real proc2!) -> Resume isolates Epoch 1 as stale/historical
+        # -> update focus to proc2 -> force_new_epoch=True collects Epoch 2 with a brand-new LiveCaptureReceipt!
         corpus = os.path.join(self.tmp_dir, "c_new_epoch")
-        focus = self._live_focus_for_proc(self.proc)
+        focus1 = self._live_focus_for_proc(self.proc)
         eng1 = ExpertDiagnosticEngine(corpus_dir=corpus)
         sess1 = eng1.start_investigation(
             problem_statement="general health check",
             pid=self.proc.pid,
             companion_elf=self.bin_path,
-            focus_selection=focus,
+            focus_selection=focus1,
         )
         sess1._step_classify()
         sess1._step_assess()
         sess1._step_plan()
         sess1._execute_focus_collection()
         ev_ep1 = sess1.focus_application["inspected_buffers"][0]["evidence_ids"][0]
+        rcpt_ep1 = sess1.focus_application["provenance_trust"]["receipt_id"]
+        self.assertTrue(bool(rcpt_ep1))
         sess1._save_to_disk()
         inv_id = sess1.investigation_id
 
-        # Resume under changed target -> stale invalidated, then re-collect in new epoch against real live target
-        eng2 = ExpertDiagnosticEngine(corpus_dir=corpus)
-        resumed = eng2.continue_investigation(inv_id, collected_only=True, focus_selection=focus)
-        resumed._execute_focus_collection(force_new_epoch=True)
-        self.assertEqual(resumed.focus_application["capture_epoch"], 2)
-        ev_ep2 = resumed.focus_application["inspected_buffers"][0]["evidence_ids"][0]
-        self.assertNotEqual(ev_ep1, ev_ep2)
-        # Both historical epoch-1 and fresh epoch-2 records coexist cleanly in ledger
-        self.assertTrue(resumed.ledger.has(ev_ep1))
-        self.assertTrue(resumed.ledger.has(ev_ep2))
-        self.assertEqual(resumed.ledger.get_record(ev_ep2).target_identity.get("capture_epoch"), 2)
-        self.assertTrue(resumed.focus_application["provenance_trust"]["has_production_receipt"])
+        # Spawn a genuinely different target process (new PID + new process_start_time)
+        proc2 = subprocess.Popen([self.bin_path])
+        try:
+            time.sleep(0.35)
+            # Step 1: Resume against changed target (simulate same PID reused with proc2's start_time)
+            eng2 = ExpertDiagnosticEngine(corpus_dir=corpus)
+            adp_changed = LocalTargetAdapter()
+            pi2 = adp_changed.get_process_identity(proc2.pid, force=True)
+            orig_pi1 = adp_changed.get_process_identity
+            with mock.patch.object(
+                adp_changed,
+                "get_process_identity",
+                side_effect=lambda p, force=False: {**orig_pi1(p, force=force), "start_time": pi2["start_time"]},
+            ):
+                resumed = eng2.continue_investigation(inv_id, collected_only=True, focus_selection=focus1, adapter=adp_changed)
+
+            # Historical Epoch 1 evidence is preserved in ledger, isolated as stale/historical, cache cleared
+            self.assertTrue(resumed.focus_application["stale_identity_invalidated"])
+            self.assertEqual(resumed.focus_application["status"], "stale_identity")
+            self.assertEqual(resumed.focus_application["provenance_trust"]["authoritative_ids"], [])
+            self.assertIn(ev_ep1, resumed.focus_application["provenance_trust"]["historical_unverified_ids"])
+            self.assertTrue(resumed.ledger.has(ev_ep1))
+
+            # Step 2: Re-target to real proc2 with fresh Focus selection and collect under a NEW Capture Epoch (2)
+            focus2 = self._live_focus_for_proc(proc2)
+            resumed.pid = proc2.pid
+            resumed.focus_selection = focus2
+            resumed._execute_focus_collection(force_new_epoch=True)
+            self.assertEqual(resumed.focus_application["capture_epoch"], 2)
+            self.assertTrue(resumed.focus_application["identity_verified"])
+            self.assertFalse(resumed.focus_application["stale_identity_invalidated"])
+            ev_ep2 = resumed.focus_application["inspected_buffers"][0]["evidence_ids"][0]
+            rcpt_ep2 = resumed.focus_application["provenance_trust"]["receipt_id"]
+            self.assertNotEqual(ev_ep1, ev_ep2)
+            self.assertTrue(bool(rcpt_ep2))
+            self.assertNotEqual(rcpt_ep2, rcpt_ep1)
+            # Both Epoch 1 (historical) and Epoch 2 (fresh authoritative) coexist cleanly in ledger
+            self.assertTrue(resumed.ledger.has(ev_ep1))
+            self.assertTrue(resumed.ledger.has(ev_ep2))
+            self.assertEqual(resumed.ledger.get_record(ev_ep2).target_identity.get("pid"), proc2.pid)
+            self.assertEqual(resumed.ledger.get_record(ev_ep2).target_identity.get("capture_epoch"), 2)
+            self.assertEqual(resumed.ledger.get_record(ev_ep2).provenance.get("provenance_class"), "LIVE_RUNTIME_CAPTURE")
+        finally:
+            proc2.terminate()
+            proc2.wait(timeout=3)
 
     # ------------------------------------------------------------------
     # 13. Trust Store & Corpus permission failure does NOT corrupt existing persisted data
@@ -649,6 +690,53 @@ class TestPhase12CIdentityLedgerConsistency(unittest.TestCase):
         self.assertEqual(open(sess_json_path, "rb").read(), before_sess_bytes)
         if before_ts_bytes is not None:
             self.assertEqual(open(ts_path, "rb").read(), before_ts_bytes)
+
+
+    # ------------------------------------------------------------------
+    # 14. P0-2: Resume fails closed on missing adapter, timeout, exception, and guards HEALTHY verdict
+    # ------------------------------------------------------------------
+
+    def test_14_resume_fail_closed_on_missing_adapter_timeout_and_exception(self) -> None:
+        corpus = os.path.join(self.tmp_dir, "c_p02_fail_closed")
+        focus = self._live_focus_for_proc(self.proc)
+        eng1 = ExpertDiagnosticEngine(corpus_dir=corpus)
+        sess1 = eng1.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=focus,
+        )
+        sess1._step_classify()
+        sess1._step_assess()
+        sess1._step_plan()
+        sess1._execute_focus_collection()
+        ev_id = sess1.focus_application["inspected_buffers"][0]["evidence_ids"][0]
+        sess1._save_to_disk()
+        inv_id = sess1.investigation_id
+
+        # 14a. Missing adapter on resume -> MUST fail closed (never skip identity check!)
+        eng_none = ExpertDiagnosticEngine(corpus_dir=corpus)
+        res_none = eng_none.continue_investigation(inv_id, collected_only=True, focus_selection=focus)
+        res_none.adapter = None
+        res_none._reconcile_focus_ledger_on_resume(new_focus_epoch=False)
+        self.assertTrue(res_none.focus_application["stale_identity_invalidated"])
+        self.assertEqual(res_none.focus_application["stale_identity_reason"], "missing_adapter_on_resume")
+        self.assertEqual(res_none.focus_application["status"], "stale_identity")
+        self.assertEqual(res_none.focus_application["provenance_trust"]["authoritative_ids"], [])
+        self.assertIn(ev_id, res_none.focus_application["provenance_trust"]["historical_unverified_ids"])
+
+        # 14b. TimeoutError raised during resume identity check -> MUST fail closed!
+        eng_to = ExpertDiagnosticEngine(corpus_dir=corpus)
+        with mock.patch("extractor.preflight_focus.verify_focus_target_identity", side_effect=TimeoutError("ssh timeout")):
+            res_to = eng_to.continue_investigation(inv_id, collected_only=True, focus_selection=focus)
+        self.assertTrue(res_to.focus_application["stale_identity_invalidated"])
+        self.assertEqual(res_to.focus_application["stale_identity_reason"], "resume_identity_check_error:TimeoutError")
+        self.assertEqual(res_to.focus_application["provenance_trust"]["authoritative_ids"], [])
+
+        # 14c. Stale Focus scope must NEVER emit an unqualified HEALTHY verdict in result_from_session
+        res_to.final_verdict = "HEALTHY"
+        dr = result_from_session(res_to)
+        self.assertNotEqual(dr.get("verdict"), "HEALTHY")
 
 if __name__ == "__main__":
     unittest.main()

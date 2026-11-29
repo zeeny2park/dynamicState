@@ -2664,50 +2664,60 @@ class AdaptiveInvestigationSession:
         fa = self.focus_application
         if not isinstance(fa, dict):
             return
-        if self.pid and int(self.pid) > 1 and self.adapter is not None:
-            try:
-                from .preflight_focus import verify_focus_target_identity
-                _res_id_ok, _res_id_reason, _res_id_snap = verify_focus_target_identity(
-                    self.adapter,
-                    int(self.pid),
-                    self.focus_selection,
-                    self.companion_elf,
-                    capture_epoch=fa.get("capture_epoch", getattr(self, "_focus_epoch", 1)),
-                    force_live=True,
-                )
-                if not _res_id_ok:
-                    fa["stale_identity_invalidated"] = True
-                    fa["stale_identity_reason"] = _res_id_reason
-                    fa["identity_verified"] = False
-                    fa["requires_new_capture_epoch"] = True
-                    fa["status"] = "stale_identity"
-                    fa["current_target_identity"] = _res_id_snap
-                    if hasattr(self.evidence_provider, "_focus_epoch_cache"):
-                        self.evidence_provider._focus_epoch_cache.clear()
-                    # Retain historical evidence without deleting it, but reclassify as historical/unverified
-                    # for the current target so stale evidence cannot authorize current conclusions.
-                    _pt_s = fa.setdefault("provenance_trust", {
-                        "authoritative_ids": [], "unverified_ids": [], "has_production_receipt": False,
-                    })
-                    _hist = list(_pt_s.get("historical_unverified_ids") or [])
-                    for _aid in list(_pt_s.get("authoritative_ids") or []) + list(fa.get("evidence_ids") or []):
-                        if _aid and _aid not in _hist:
-                            _hist.append(_aid)
-                    _pt_s["historical_unverified_ids"] = _hist
-                    _pt_s["authoritative_ids"] = []
-                    _pt_s["has_production_receipt"] = False
-                    _pt_s["receipt_rejection_reason"] = _res_id_reason
-                    _ob = fa.setdefault("observation_breakdown", {"fresh": 0, "cached": 0, "historical": 0})
-                    _ob["historical"] = len(_hist)
-                    _ob["fresh"] = 0
-                    self._focus_collected = True
-                    if self.target_assessment is not None:
-                        _lim = f"Stale Focus target identity invalidated on resume ({_res_id_reason}); new capture epoch required"
-                        if _lim not in self.target_assessment.limitations:
-                            self.target_assessment.limitations.append(_lim)
-                    return
-            except Exception:
-                pass
+        def _fail_closed_stale_resume(reason: str, snap: Optional[Dict[str, Any]] = None) -> None:
+            fa["stale_identity_invalidated"] = True
+            fa["stale_identity_reason"] = reason
+            fa["identity_verified"] = False
+            fa["requires_new_capture_epoch"] = True
+            fa["status"] = "stale_identity"
+            if isinstance(snap, dict):
+                fa["current_target_identity"] = snap
+            if hasattr(self.evidence_provider, "_focus_epoch_cache"):
+                self.evidence_provider._focus_epoch_cache.clear()
+            _pt_s = fa.setdefault("provenance_trust", {
+                "authoritative_ids": [], "unverified_ids": [], "has_production_receipt": False,
+            })
+            _hist = list(_pt_s.get("historical_unverified_ids") or [])
+            for _aid in list(_pt_s.get("authoritative_ids") or []) + list(fa.get("evidence_ids") or []):
+                if _aid and _aid not in _hist:
+                    _hist.append(_aid)
+            _pt_s["historical_unverified_ids"] = _hist
+            _pt_s["authoritative_ids"] = []
+            _pt_s["has_production_receipt"] = False
+            _pt_s["receipt_rejection_reason"] = reason
+            _ob = fa.setdefault("observation_breakdown", {"fresh": 0, "cached": 0, "historical": 0})
+            _ob["historical"] = len(_hist)
+            _ob["fresh"] = 0
+            self._focus_collected = True
+            if self.target_assessment is not None:
+                _lim = f"Stale Focus target identity invalidated on resume ({reason}); new capture epoch required"
+                if _lim not in self.target_assessment.limitations:
+                    self.target_assessment.limitations.append(_lim)
+
+        # P0-2: Strictly fail-closed identity verification on resume.
+        # Missing PID, missing adapter, timeout, exception, or malformed identity NEVER allows reuse.
+        if not self.pid or isinstance(self.pid, bool) or int(self.pid) <= 1:
+            _fail_closed_stale_resume("invalid_or_missing_pid_on_resume")
+            return
+        if self.adapter is None:
+            _fail_closed_stale_resume("missing_adapter_on_resume")
+            return
+        try:
+            from .preflight_focus import verify_focus_target_identity
+            _res_id_ok, _res_id_reason, _res_id_snap = verify_focus_target_identity(
+                self.adapter,
+                int(self.pid),
+                self.focus_selection,
+                self.companion_elf,
+                capture_epoch=fa.get("capture_epoch", getattr(self, "_focus_epoch", 1)),
+                force_live=True,
+            )
+        except Exception as _res_exc:
+            _fail_closed_stale_resume(f"resume_identity_check_error:{type(_res_exc).__name__}")
+            return
+        if not _res_id_ok:
+            _fail_closed_stale_resume(_res_id_reason or "resume_identity_verification_failed", _res_id_snap)
+            return
         # Check whether collected focus records exist in memory/disk that were not yet admitted to ledger
         existing_focus_recs = [
             r for r in (self.collected_evidence_records or [])

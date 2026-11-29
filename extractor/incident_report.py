@@ -240,8 +240,12 @@ def result_from_session(session: Any) -> Dict[str, Any]:
                 target["abi_source"] = "export_time_detection"
         except Exception:  # noqa: BLE001
             pass
+    _eff_verdict = str(sec_a.get("overall_result") or VERDICT_INCONCLUSIVE)
+    _fa_chk = target.get("focus_selection")
+    if isinstance(_fa_chk, dict) and (_fa_chk.get("stale_identity_invalidated") or _fa_chk.get("status") == "stale_identity") and _eff_verdict == "HEALTHY":
+        _eff_verdict = VERDICT_INCONCLUSIVE
     return {
-        "verdict": str(sec_a.get("overall_result") or VERDICT_INCONCLUSIVE),
+        "verdict": _eff_verdict,
         "confidence": float(getattr(concl, "confidence", 0.0) or 0.0),
         "confidence_basis": str(getattr(concl, "confidence_basis", "") or ""),
         "summary": str(sec_a.get("verdict_rationale") or ""),

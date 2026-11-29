@@ -700,8 +700,13 @@ def migrate_target_identity(raw: Any) -> Optional[Dict[str, Any]]:
     migrated = dict(raw)
     migrated.setdefault("schema_version", CANONICAL_TARGET_IDENTITY_SCHEMA_VERSION)
     if "live_build_id" not in migrated:
-        # Legacy records may store build_id only; preserve as live_build_id only if not marked companion-only
-        migrated["live_build_id"] = _norm_build_id(migrated.get("build_id"))
+        # P0-1: Legacy records with only an ambiguous build_id MUST NOT be promoted to live_build_id.
+        # Preserve the historical value under legacy_unverified_build_id while keeping live_build_id=None.
+        migrated["live_build_id"] = None
+        legacy_bid = _norm_build_id(migrated.get("build_id"))
+        if legacy_bid is not None:
+            migrated["legacy_unverified_build_id"] = legacy_bid
+        migrated["legacy_identity_migrated"] = True
     migrated.setdefault("companion_build_id", None)
     migrated.setdefault("selection_build_id", None)
     if "executable_path" not in migrated:
