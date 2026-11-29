@@ -157,7 +157,13 @@ class TestPhase1PreflightAndFocusSelection(unittest.TestCase):
         cls.proc = fixture_popen([cls.bin_path])
         time.sleep(0.25)
 
-        cls.rt = AgentRuntime(corpus_dir=os.path.join(cls.tmp_dir, "corpus_srv"))
+        srv_corpus = os.path.join(cls.tmp_dir, "corpus_srv")
+        os.makedirs(srv_corpus, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(srv_corpus, 0o700)
+        except Exception:
+            pass
+        cls.rt = AgentRuntime(corpus_dir=srv_corpus)
         cls.httpd = run_server(cls.rt, host="127.0.0.1", port=0)
         cls._srv_thread = threading.Thread(target=cls.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         cls._srv_thread.start()
@@ -891,14 +897,17 @@ class TestPhase1PreflightAndFocusSelection(unittest.TestCase):
             obs1, _ = ep.collect_focus_observations(self.proc.pid, self.bin_path, buf_focus, epoch_id=1, session_id="s1")
             obs2, _ = ep.collect_focus_observations(self.proc.pid, self.bin_path, buf_focus, epoch_id=1, session_id="s1")
             self.assertEqual(spy_eval.call_count, 1)
-            self.assertEqual(obs1["cache_reuse"]["physical_reads"], 1)
+            self.assertGreaterEqual(obs1["cache_reuse"]["physical_reads"], 1)
+            self.assertGreater(obs1["collection_cost"]["measured_bytes_read"], 0)
+            self.assertEqual(obs2["collection_cost"]["measured_bytes_read"], 0)
+            self.assertEqual(obs2["collection_cost"]["physical_read_operations"], 0)
             self.assertEqual(obs2["cache_reuse"]["physical_reads"], 0)
             self.assertEqual(obs2["cache_reuse"]["reused_reads"], 1)
 
             # New epoch permits a fresh read
             obs3, _ = ep.collect_focus_observations(self.proc.pid, self.bin_path, buf_focus, epoch_id=2, session_id="s1")
             self.assertEqual(spy_eval.call_count, 2)
-            self.assertEqual(obs3["cache_reuse"]["physical_reads"], 1)
+            self.assertGreaterEqual(obs3["cache_reuse"]["physical_reads"], 1)
 
             # Target identity change (different process_start_time) invalidates cache
             changed_focus = dict(buf_focus)
@@ -907,7 +916,7 @@ class TestPhase1PreflightAndFocusSelection(unittest.TestCase):
             changed_focus["target"]["process_identity"]["process_start_time"] = int(buf_focus["target"]["process_identity"]["process_start_time"]) + 1
             obs4, _ = ep.collect_focus_observations(self.proc.pid, self.bin_path, changed_focus, epoch_id=2, session_id="s1")
             self.assertEqual(spy_eval.call_count, 3)
-            self.assertEqual(obs4["cache_reuse"]["physical_reads"], 1)
+            self.assertGreaterEqual(obs4["cache_reuse"]["physical_reads"], 1)
 
         # Per-TID filtered path used when adapter exposes read_thread_sample(pid, tid)
         thr_focus = self._build_live_focus(threads=[{
@@ -968,6 +977,322 @@ class TestPhase1PreflightAndFocusSelection(unittest.TestCase):
         resumed._reconcile_focus_ledger_on_resume(new_focus_epoch=False)
         self.assertTrue(resumed.ledger.has(buf_ev_id))
         self.assertIn(buf_ev_id, resumed.focus_application["ledger_admission"]["admitted_ids"])
+
+
+    def test_13_estimated_bytes_alone_cannot_issue_receipt_and_preserves_unverified(self) -> None:
+        buf_focus = self._build_live_focus(buffers=[{
+            "expression": "gpMem->buffers[9]",
+            "symbol_path": "gpMem->buffers[9]",
+            "type_name": "BufferSlot",
+            "pool_expression": "*gpMem",
+            "slot_index": 9,
+            "evidence_basis": "POOL_SCAN",
+        }])
+        eng = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12a_est"))
+        sess = eng.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=buf_focus,
+        )
+        sess._step_classify()
+        sess._step_assess()
+        sess._step_plan()
+
+        # Simulate an uninstrumented evaluation that produces estimated_bytes_read > 0
+        # while performing zero adapter-measured physical reads (focus_tx.physical_bytes_read == 0).
+        fake_val = {
+            "symbol": "gpMem->buffers[9]",
+            "status": "OBSERVED",
+            "value": {"owner_tid": 1234, "used_bytes": 4096},
+            "address": 0x7f0000001000,
+            "type_name": "BufferSlot",
+            "_measured_bytes_read": 0,
+            "_physical_read_operations": 0,
+            "_remote_command_count": 0,
+            "_estimated_bytes_read": 512,
+        }
+        from extractor.runtime_evidence_provider import RuntimeEvidenceRecord
+        fake_rec = RuntimeEvidenceRecord(
+            evidence_id="ev_est_only",
+            collection_method="dwarf_expression_eval",
+            target_pid=self.proc.pid,
+            source_variable="gpMem->buffers[9]",
+            observed_value=fake_val["value"],
+            collection_scope="FOCUSED_BUFFER",
+            collection_status="SUCCESS",
+        )
+        with mock.patch.object(
+            sess.evidence_provider,
+            "evaluate_dwarf_expression",
+            return_value=(fake_val, [fake_rec]),
+        ):
+            sess._execute_focus_collection()
+
+        fa = sess.focus_application
+        pt = fa["provenance_trust"]
+        cc = fa["collection_cost"]
+        self.assertFalse(pt["has_production_receipt"])
+        self.assertIsNone(pt["receipt_id"])
+        self.assertEqual(pt["receipt_rejection_reason"], "no_measured_physical_reads")
+        self.assertEqual(pt["tx_measured_bytes_read"], 0)
+        self.assertEqual(cc["measured_bytes_read"], 0)
+        self.assertEqual(cc["physical_read_operations"], 0)
+        self.assertGreater(cc["estimated_bytes_read"], 0)
+        self.assertEqual(pt["authoritative_ids"], [])
+        self.assertGreaterEqual(len(pt["unverified_ids"]), 1)
+        # Observation is still preserved in EvidenceLedger as IMPORTED_UNVERIFIED
+        ev_id = fa["inspected_buffers"][0]["evidence_ids"][0]
+        self.assertTrue(sess.ledger.has(ev_id))
+        rec_l = sess.ledger.get_record(ev_id)
+        self.assertEqual(rec_l.provenance.get("provenance_class"), "IMPORTED_UNVERIFIED")
+
+    def test_14_actual_measured_reads_issue_verified_receipt_bound_to_tx_and_identity(self) -> None:
+        worker_tid = self._find_buf9_worker_tid()
+        live_focus = self._build_live_focus(
+            buffers=[{
+                "expression": "gpMem->buffers[9]",
+                "symbol_path": "gpMem->buffers[9]",
+                "type_name": "BufferSlot",
+                "pool_expression": "*gpMem",
+                "slot_index": 9,
+                "evidence_basis": "POOL_SCAN",
+            }],
+            threads=[{
+                "tid": worker_tid,
+                "thread_name": "buf9_worker",
+                "evidence_basis": "RUNTIME_THREAD_INSPECT",
+            }],
+        )
+        eng = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12a_meas"))
+        sess = eng.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=live_focus,
+        )
+        sess._step_classify()
+        sess._step_assess()
+        sess._step_plan()
+        sess._execute_focus_collection()
+
+        fa = sess.focus_application
+        pt = fa["provenance_trust"]
+        cc = fa["collection_cost"]
+        self.assertTrue(pt["has_production_receipt"])
+        self.assertTrue(bool(pt["receipt_id"]))
+        self.assertIsNone(pt["receipt_rejection_reason"])
+        self.assertGreater(pt["tx_measured_bytes_read"], 0)
+        self.assertGreater(pt["tx_physical_read_operations"], 0)
+        self.assertGreater(cc["measured_bytes_read"], 0)
+        self.assertGreater(cc["physical_read_operations"], 0)
+        self.assertEqual(cc["estimated_bytes_read"], 0)
+        self.assertEqual(cc["cache_reuse_count"], 0)
+        self.assertGreaterEqual(len(pt["authoritative_ids"]), 2)
+        for ev_id in fa["inspected_buffers"][0]["evidence_ids"]:
+            rec_l = sess.ledger.get_record(ev_id)
+            self.assertEqual(rec_l.provenance.get("provenance_class"), "LIVE_RUNTIME_CAPTURE")
+
+    def test_15_mismatched_target_identity_rejects_receipt_issuance(self) -> None:
+        bad_focus = self._build_live_focus(buffers=[{
+            "expression": "gpMem->buffers[9]",
+            "symbol_path": "gpMem->buffers[9]",
+            "type_name": "BufferSlot",
+            "pool_expression": "*gpMem",
+            "slot_index": 9,
+            "evidence_basis": "POOL_SCAN",
+        }])
+        bad_focus.pop("selection_digest", None)
+        bad_focus["debug_image"] = {"build_id": "deadbeef00000000000000000000000000000000"}
+        eng = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12a_mis"))
+        sess = eng.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=bad_focus,
+        )
+        sess._step_classify()
+        sess._step_assess()
+        sess._step_plan()
+        # Ensure target_assessment has a real build_id that differs from bad_focus
+        sess.target_assessment.build_id = "1111111122222222333333334444444455555555"
+        sess._execute_focus_collection()
+
+        pt = sess.focus_application["provenance_trust"]
+        self.assertFalse(pt["has_production_receipt"])
+        self.assertIsNone(pt["receipt_id"])
+        self.assertTrue(str(pt["receipt_rejection_reason"]).startswith("build_id_mismatch"))
+        self.assertEqual(pt["authoritative_ids"], [])
+        self.assertGreaterEqual(len(pt["unverified_ids"]), 1)
+
+    def test_16_mixed_cache_and_fresh_preserves_per_record_provenance_and_zero_cache_phys_reads(self) -> None:
+        buf9 = {
+            "expression": "gpMem->buffers[9]",
+            "symbol_path": "gpMem->buffers[9]",
+            "type_name": "BufferSlot",
+            "pool_expression": "*gpMem",
+            "slot_index": 9,
+            "evidence_basis": "POOL_SCAN",
+        }
+        buf14 = {
+            "expression": "gpMem->buffers[14]",
+            "symbol_path": "gpMem->buffers[14]",
+            "type_name": "BufferSlot",
+            "pool_expression": "*gpMem",
+            "slot_index": 14,
+            "evidence_basis": "POOL_SCAN",
+        }
+        eng = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12a_mix"))
+        mixed_focus = self._build_live_focus(buffers=[buf9, buf14])
+        sess = eng.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=mixed_focus,
+        )
+        sess._step_classify()
+        sess._step_assess()
+        sess._step_plan()
+
+        # Pre-warm ONLY buf9 in epoch 1 on the provider cache
+        warm_focus = self._build_live_focus(buffers=[buf9])
+        sess.evidence_provider.collect_focus_observations(
+            self.proc.pid, self.bin_path, warm_focus, epoch_id=1, session_id=sess.investigation_id
+        )
+
+        # Now run _execute_focus_collection() in epoch 1 with [buf9 (cached), buf14 (fresh)]
+        sess._execute_focus_collection()
+        fa = sess.focus_application
+        pt = fa["provenance_trust"]
+        cc = fa["collection_cost"]
+
+        self.assertTrue(pt["has_production_receipt"])
+        self.assertGreaterEqual(cc["cache_reuse_count"], 1)
+        self.assertGreater(cc["measured_bytes_read"], 0)
+        self.assertGreater(cc["physical_read_operations"], 0)
+
+        by_expr = {b["expression"]: b for b in fa["inspected_buffers"]}
+        self.assertTrue(by_expr["gpMem->buffers[9]"]["reused_from_cache"])
+        self.assertEqual(by_expr["gpMem->buffers[9]"]["measured_bytes_read"], 0)
+        self.assertEqual(by_expr["gpMem->buffers[9]"]["physical_read_operations"], 0)
+
+        self.assertFalse(by_expr["gpMem->buffers[14]"]["reused_from_cache"])
+        self.assertGreater(by_expr["gpMem->buffers[14]"]["measured_bytes_read"], 0)
+        self.assertGreater(by_expr["gpMem->buffers[14]"]["physical_read_operations"], 0)
+
+        ev9 = by_expr["gpMem->buffers[9]"]["evidence_ids"][0]
+        ev14 = by_expr["gpMem->buffers[14]"]["evidence_ids"][0]
+        self.assertIn(ev14, pt["authoritative_ids"])
+        self.assertIn(ev9, pt["unverified_ids"])
+        self.assertNotIn(ev9, pt["authoritative_ids"])
+        self.assertEqual(sess.ledger.get_record(ev14).provenance.get("provenance_class"), "LIVE_RUNTIME_CAPTURE")
+        self.assertEqual(sess.ledger.get_record(ev9).provenance.get("provenance_class"), "IMPORTED_UNVERIFIED")
+
+    def test_17_budget_no_double_counting_and_resume_never_manufactures_receipts(self) -> None:
+        from extractor.observation_budget import ObservationBudgetLimits, ObservationBudgetTracker
+
+        buf9 = {
+            "expression": "gpMem->buffers[9]",
+            "symbol_path": "gpMem->buffers[9]",
+            "type_name": "BufferSlot",
+            "pool_expression": "*gpMem",
+            "slot_index": 9,
+            "evidence_basis": "POOL_SCAN",
+        }
+        buf_focus = self._build_live_focus(buffers=[buf9])
+        bt = ObservationBudgetTracker(ObservationBudgetLimits(max_samples=10, max_bytes_read=65536, max_wall_clock_ms=5000.0))
+        bt.start()
+        eng = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12a_bgt"))
+        sess = eng.start_investigation(
+            problem_statement="general health check",
+            pid=self.proc.pid,
+            companion_elf=self.bin_path,
+            focus_selection=buf_focus,
+            budget_tracker=bt,
+        )
+        obs1, _ = sess.evidence_provider.collect_focus_observations(
+            self.proc.pid, self.bin_path, buf_focus, epoch_id=1, session_id="s_bgt"
+        )
+        snap1 = bt.to_dict()["metrics"]
+        samples_after_1 = snap1["samples_collected"]
+        bytes_after_1 = snap1["measured_bytes_read"]
+        self.assertEqual(samples_after_1, 1)
+        self.assertEqual(bytes_after_1, obs1["collection_cost"]["measured_bytes_read"])
+
+        # Cache hit in same epoch must NOT deduct additional budget or double-count
+        obs2, _ = sess.evidence_provider.collect_focus_observations(
+            self.proc.pid, self.bin_path, buf_focus, epoch_id=1, session_id="s_bgt"
+        )
+        snap2 = bt.to_dict()["metrics"]
+        self.assertEqual(snap2["samples_collected"], samples_after_1)
+        self.assertEqual(snap2["measured_bytes_read"], bytes_after_1)
+        self.assertEqual(obs2["collection_cost"]["measured_bytes_read"], 0)
+        self.assertEqual(obs2["collection_cost"]["cache_reuse_count"], 1)
+
+        # Resume recovery must NOT manufacture or reuse a LiveCaptureReceipt
+        sess._step_classify()
+        sess._step_assess()
+        sess._step_plan()
+        sess._execute_focus_collection(force_new_epoch=True)
+        sess._save_to_disk()
+        inv_id = sess.investigation_id
+
+        eng2 = ExpertDiagnosticEngine(corpus_dir=os.path.join(self.tmp_dir, "corpus_p12a_bgt"))
+        resumed = eng2.continue_investigation(inv_id, collected_only=True, focus_selection=buf_focus)
+        buf_ev_id = resumed.focus_application["inspected_buffers"][0]["evidence_ids"][0]
+        resumed.ledger._by_id.pop(buf_ev_id, None)
+        resumed.focus_application["ledger_admission"]["admitted_ids"] = []
+        resumed.focus_application["provenance_trust"]["authoritative_ids"] = []
+        resumed.focus_application["provenance_trust"]["unverified_ids"] = []
+        resumed._reconcile_focus_ledger_on_resume(new_focus_epoch=False)
+        rec_after = resumed.ledger.get_record(buf_ev_id)
+        self.assertIsNotNone(rec_after)
+        self.assertEqual(rec_after.provenance.get("provenance_class"), "IMPORTED_UNVERIFIED")
+        self.assertIn(buf_ev_id, resumed.focus_application["provenance_trust"]["unverified_ids"])
+
+    def test_18_remote_ssh_adapter_separates_remote_commands_measured_reads_and_cache_hits(self) -> None:
+        import base64
+        from extractor.target_adapter import RemoteSshTargetAdapter
+
+        payload = b"hello-remote-proc-data"
+        b64_payload = base64.b64encode(payload).decode("ascii")
+        shell_threads_out = (
+            "@@T 101\n"
+            "@@F stat\n"
+            "101 (worker) S 1 1 1 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 100 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+            "@@F syscall\n"
+            "202 0x1 0x0 0x0 0x0 0x0 0x0 0x7fff 0x7fff\n"
+            "@@END\n"
+        )
+
+        def fake_runner(args, timeout=None, input_bytes=None):
+            cmd_s = " ".join(str(a) for a in args)
+            if "@@RAW" in cmd_s:
+                return 0, f"@@RAW\n{b64_payload}\n@@END\n", ""
+            return 0, shell_threads_out, ""
+
+        adapter = RemoteSshTargetAdapter(host="127.0.0.1", user="tester", command_runner=fake_runner)
+        adapter.collector_path = None
+
+        data = adapter.read_target_file(101, "/tmp/custom_blob", 1024)
+        self.assertEqual(data, payload)
+        self.assertEqual(adapter.remote_command_count, 1)
+        self.assertEqual(adapter.physical_reads_count, 1)
+        self.assertEqual(adapter.physical_bytes_read, len(payload))
+
+        # Fresh remote thread sample read -> increments remote_command_count and measured bytes
+        t_samples = adapter.read_thread_samples(101)
+        self.assertIsNotNone(t_samples)
+        self.assertEqual(adapter.remote_command_count, 2)
+        self.assertEqual(adapter.physical_reads_count, 2)
+        self.assertEqual(adapter.physical_bytes_read, len(payload) + len(shell_threads_out.encode("utf-8")))
+
+        # Immediate second call hits micro-cache -> ZERO additional remote commands or physical reads!
+        t_samples_2 = adapter.read_thread_samples(101)
+        self.assertIsNotNone(t_samples_2)
+        self.assertEqual(adapter.remote_command_count, 2)
+        self.assertEqual(adapter.physical_reads_count, 2)
+        self.assertEqual(adapter.physical_bytes_read, len(payload) + len(shell_threads_out.encode("utf-8")))
 
 if __name__ == "__main__":
     unittest.main()

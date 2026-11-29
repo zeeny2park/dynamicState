@@ -105,6 +105,10 @@ class AgentRuntime:
                 self.trust_store = DurableTrustStore(env_ts_path)
             else:
                 os.makedirs(self.corpus_dir, mode=0o700, exist_ok=True)
+                try:
+                    os.chmod(self.corpus_dir, 0o700)
+                except Exception:
+                    pass
                 self.trust_store = DurableTrustStore(os.path.join(self.corpus_dir, "trust_store.json"))
         if not self.allow_non_durable_trust and not getattr(self.trust_store, "is_durable", bool(getattr(self.trust_store, "store_path", None))):
             raise RuntimeError(

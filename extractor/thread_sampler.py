@@ -318,11 +318,12 @@ def _dwarf_data_for(idx: Any, path: str) -> _DwarfData:
 
 def _read_proc_file(path: str, counters: Optional[Dict[str, int]]) -> Optional[str]:
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            data = f.read()
+        with open(path, "rb") as f:
+            raw = f.read()
         if counters is not None:
             counters["proc_reads"] = counters.get("proc_reads", 0) + 1
-        return data
+            counters["proc_bytes"] = counters.get("proc_bytes", 0) + len(raw)
+        return raw.decode("utf-8", errors="replace")
     except OSError:
         if counters is not None:
             counters["proc_read_errors"] = counters.get("proc_read_errors", 0) + 1

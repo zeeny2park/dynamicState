@@ -504,6 +504,8 @@ class TargetExecutionAdapter(ABC):
             self._unscoped_physical_reads_count: int = 0
         if not hasattr(self, "_unscoped_physical_bytes_read"):
             self._unscoped_physical_bytes_read: int = 0
+        if not hasattr(self, "_remote_command_count"):
+            self._remote_command_count: int = 0
         if not hasattr(self, "_capture_epoch"):
             self._capture_epoch: int = 0
         if not hasattr(self, "_pinned_identities"):
@@ -578,6 +580,11 @@ class TargetExecutionAdapter(ABC):
         return self._unscoped_physical_bytes_read
 
     @property
+    def remote_command_count(self) -> int:
+        self._ensure_tracking_state()
+        return self._remote_command_count
+
+    @property
     def capture_epoch(self) -> int:
         self._ensure_tracking_state()
         return self._capture_epoch
@@ -599,6 +606,7 @@ class TargetExecutionAdapter(ABC):
         self._physical_bytes_read = 0
         self._unscoped_physical_reads_count = 0
         self._unscoped_physical_bytes_read = 0
+        self._remote_command_count = 0
         self._observation_dedup_cache.clear()
         self._issued_live_receipts.clear()
         self._last_committed_transaction = None
@@ -1647,7 +1655,10 @@ class LocalTargetAdapter(TargetExecutionAdapter):
     def read_target_file(self, pid: int, path: str, max_bytes: int) -> Optional[bytes]:
         try:
             with open(path, "rb") as fh:
-                return fh.read(max(0, int(max_bytes)))
+                data = fh.read(max(0, int(max_bytes)))
+            if data:
+                self._record_physical_read(len(data), 1, data=data, pid=pid, requested_size=max_bytes, status="OBSERVED")
+            return data
         except OSError:
             return None
 
@@ -1740,7 +1751,15 @@ class LocalTargetAdapter(TargetExecutionAdapter):
 
     def read_thread_samples(self, pid: int, counters: Optional[Dict[str, int]] = None) -> Optional[List[Dict[str, Any]]]:
         from .thread_sampler import read_local_thread_samples
-        return read_local_thread_samples(pid, counters if counters is not None else {})
+        c = counters if counters is not None else {}
+        before_bytes = int(c.get("proc_bytes", 0) or 0)
+        before_reads = int(c.get("proc_reads", 0) or 0)
+        rows = read_local_thread_samples(pid, c)
+        delta_bytes = max(0, int(c.get("proc_bytes", 0) or 0) - before_bytes)
+        delta_reads = max(0, int(c.get("proc_reads", 0) or 0) - before_reads)
+        if delta_bytes > 0 and delta_reads > 0:
+            self._record_physical_read(delta_bytes, delta_reads, pid=pid, requested_size=delta_bytes, status="OBSERVED")
+        return rows
 
     def read_load_snapshot(self, pid: int) -> Optional[Dict[str, Any]]:
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -2715,6 +2734,7 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         ``input_bytes`` (optional) is streamed to the remote command's stdin; custom command
         runners then receive it as the ``input_bytes`` keyword argument.
         """
+        self._ensure_tracking_state()
         with self._state_lock:
             if self._auth_failed_reason is not None:
                 return -1, "", f"Permission denied (cached permanent SSH auth failure): {self._auth_failed_reason}"
@@ -2734,6 +2754,7 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         args = self._ssh_args(remote_shell_cmd, connect_timeout=t)
         t0 = time.monotonic()
         self._perf_ssh_commands += 1
+        self._remote_command_count += 1
         is_first_cmd = (self._perf_ssh_commands == 1)
         if is_first_cmd or not self.use_control_master or self._cm_disabled:
             self._perf_ssh_connections += 1
@@ -3750,6 +3771,15 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                         "stderr": "unexpected trailing data after gzip stream",
                     }
                     return None
+                if data:
+                    self._record_physical_read(
+                        len(data),
+                        1,
+                        data=data,
+                        pid=int(pid) if isinstance(pid, int) else None,
+                        requested_size=n_bytes,
+                        status="OBSERVED",
+                    )
                 return data
             # header == "@@RAW"
             if not b64_compact:
@@ -3765,6 +3795,15 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                     "stderr": "raw payload exceeds max_bytes",
                 }
                 return None
+            if data:
+                self._record_physical_read(
+                    len(data),
+                    1,
+                    data=data,
+                    pid=int(pid) if isinstance(pid, int) else None,
+                    requested_size=n_bytes,
+                    status="OBSERVED",
+                )
             return data
         except Exception as exc:  # noqa: BLE001
             self._last_file_read_error = {"category": "INVALID_DATA", "path": p_str, "rc": rc, "stderr": str(exc)[:200]}
@@ -4018,6 +4057,16 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                 return None
             if not isinstance(payload, dict) or not payload.get("success"):
                 return None
+            out_b = stdout.encode("utf-8", "replace")
+            if out_b:
+                self._record_physical_read(
+                    len(out_b),
+                    1,
+                    data=out_b,
+                    pid=int(pid),
+                    requested_size=len(out_b),
+                    status="OBSERVED",
+                )
             collected.extend(t for t in payload.get("threads", []) if isinstance(t, dict) and "tid" in t)
             after = int(payload.get("next_after_tid") or 0)
             if not payload.get("more") or after <= 0:
@@ -4051,6 +4100,16 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             return None, "shell"
         parsed = self._parse_threads_shell_output(out)
         if parsed is not None:
+            out_bytes = out.encode("utf-8", "replace")
+            if out_bytes:
+                self._record_physical_read(
+                    len(out_bytes),
+                    1,
+                    data=out_bytes,
+                    pid=int(pid),
+                    requested_size=len(out_bytes),
+                    status="OBSERVED",
+                )
             self._threads_raw_micro_cache[int(pid)] = (time.monotonic(), parsed, "shell")
         return parsed, "shell"
 

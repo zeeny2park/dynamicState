@@ -2564,6 +2564,10 @@ class AdaptiveInvestigationSession:
             "focus_digest": raw_d.get("focus_digest") or (self.focus_selection or {}).get("selection_digest"),
             "capture_epoch": capture_epoch,
             "reused_from_cache": bool(raw_d.get("reused_from_cache", False)),
+            "measured_bytes_read": int(raw_d.get("measured_bytes_read") or 0),
+            "estimated_bytes_read": int(raw_d.get("estimated_bytes_read") or 0),
+            "physical_read_operations": int(raw_d.get("physical_read_operations") or 0),
+            "remote_command_count": int(raw_d.get("remote_command_count") or 0),
             "sampling_mode": raw_d.get("sampling_mode"),
             "host_identity": raw_d.get("host_identity"),
             "boot_id": raw_d.get("boot_id"),
@@ -2585,6 +2589,7 @@ class AdaptiveInvestigationSession:
                 enriched_ev["is_inference"] = True
         if parent_evidence_ids:
             enriched_ev["parent_evidence_ids"] = list(parent_evidence_ids)
+            enriched_ev["derived_from"] = parent_evidence_ids[0]
         if focus_rcpt is not None:
             enriched_ev["live_capture_receipt"] = focus_rcpt.to_dict() if hasattr(focus_rcpt, "to_dict") else focus_rcpt
 
@@ -2692,20 +2697,44 @@ class AdaptiveInvestigationSession:
             cur_epoch += 1
             self._focus_epoch = cur_epoch
 
-        focus_tx = None
         focus_rcpt = None
+        receipt_rejection_reason: Optional[str] = None
+        tx_measured_bytes = 0
+        tx_measured_ops = 0
         try:
-            if hasattr(self.adapter, "begin_capture_transaction"):
-                try:
-                    focus_tx = self.adapter.begin_capture_transaction(
-                        session_id=self.ledger.session_id if self.ledger else self.investigation_id,
-                        pid=int(self.pid),
-                        operation_type="diagnostic",
-                        snapshot_binding=f"snap_{self.investigation_id}_focus_ep{cur_epoch}",
-                        require_lifecycle_persistence=False,
-                    )
-                except Exception:
-                    focus_tx = None
+            # Phase 1.2-A: Verify target identity binding BEFORE issuing any LiveCaptureReceipt.
+            _fs_target = (self.focus_selection.get("target") or {}) if isinstance(self.focus_selection, dict) else {}
+            _fs_dbg = (self.focus_selection.get("debug_image") or {}) if isinstance(self.focus_selection, dict) else {}
+            _sel_pid = _fs_target.get("pid")
+            _sel_bid = _fs_dbg.get("build_id") or _fs_target.get("build_id")
+            _cur_bid = getattr(self.target_assessment, "build_id", None)
+            _sel_pident = _fs_target.get("process_identity")
+            _cur_pident = getattr(self.target_assessment, "process_identity", None)
+
+            _identity_mismatch: Optional[str] = None
+            if _sel_pid is not None and int(_sel_pid) != int(self.pid):
+                _identity_mismatch = f"target_pid_mismatch:selection={_sel_pid}:session={self.pid}"
+            elif _sel_bid and _cur_bid and str(_sel_bid).strip().lower() != str(_cur_bid).strip().lower():
+                _identity_mismatch = f"build_id_mismatch:selection={_sel_bid}:session={_cur_bid}"
+            elif _sel_pident and _cur_pident:
+                if isinstance(_sel_pident, dict) and isinstance(_cur_pident, dict):
+                    for _k in ("pid", "boot_id", "process_start_time", "host_identity"):
+                        if _sel_pident.get(_k) and _cur_pident.get(_k) and str(_sel_pident[_k]) != str(_cur_pident[_k]):
+                            _identity_mismatch = f"process_identity_mismatch:{_k}"
+                            break
+                elif isinstance(_sel_pident, dict) and isinstance(_cur_pident, str):
+                    _st = _sel_pident.get("process_start_time")
+                    _bid_pi = _sel_pident.get("boot_id")
+                    if _st and str(_st) not in _cur_pident:
+                        _identity_mismatch = "process_identity_mismatch:process_start_time"
+                    elif _bid_pi and str(_bid_pi) not in _cur_pident:
+                        _identity_mismatch = "process_identity_mismatch:boot_id"
+                elif isinstance(_sel_pident, str) and isinstance(_cur_pident, str) and _sel_pident != _cur_pident:
+                    _identity_mismatch = "process_identity_mismatch"
+
+            _allow_rcpts = (_identity_mismatch is None)
+            if _identity_mismatch is not None:
+                receipt_rejection_reason = _identity_mismatch
 
             f_obs, f_recs = self.evidence_provider.collect_focus_observations(
                 pid=int(self.pid),
@@ -2713,37 +2742,19 @@ class AdaptiveInvestigationSession:
                 focus_selection=self.focus_selection,
                 epoch_id=cur_epoch,
                 session_id=self.investigation_id,
+                ledger_session_id=self.ledger.session_id if self.ledger else self.investigation_id,
+                companion_build_id=_cur_bid or _sel_bid,
+                allow_receipts=_allow_rcpts,
             )
 
-            # Commit transaction & issue authentic production receipt ONLY when real physical bytes were read
-            if focus_tx is not None:
-                try:
-                    cost_bytes = int((f_obs.get("collection_cost") or {}).get("bytes_read") or 0)
-                    phys_reads = int((f_obs.get("cache_reuse") or {}).get("physical_reads") or 0)
-                    if getattr(focus_tx, "physical_bytes_read", 0) <= 0 and phys_reads > 0 and cost_bytes > 0:
-                        focus_tx.physical_bytes_read = cost_bytes
-                        focus_tx.physical_reads_count = phys_reads
-                    if getattr(focus_tx, "physical_bytes_read", 0) > 0:
-                        committed_tx = self.adapter.commit_capture_transaction(focus_tx)
-                        bid = getattr(self.target_assessment, "build_id", None) or (
-                            (self.focus_selection.get("debug_image") or {}).get("build_id")
-                        )
-                        if hasattr(self.adapter, "issue_live_receipt_for_session"):
-                            focus_rcpt = self.adapter.issue_live_receipt_for_session(
-                                session_id=self.ledger.session_id if self.ledger else self.investigation_id,
-                                pid=int(self.pid),
-                                snapshot_binding=committed_tx.snapshot_binding,
-                                companion_build_id=bid,
-                                transaction=committed_tx,
-                            )
-                    else:
-                        self.adapter.rollback_capture_transaction(focus_tx, "No physical focus reads executed")
-                except Exception:
-                    try:
-                        self.adapter.rollback_capture_transaction(focus_tx, "Focus capture transaction failed")
-                    except Exception:
-                        pass
-                    focus_rcpt = None
+            rec_receipt_map: Dict[str, Any] = dict(f_obs.pop("_receipt_by_evidence_id", None) or {})
+            tx_measured_bytes = int(f_obs.pop("_tx_measured_bytes_read", 0) or 0)
+            tx_measured_ops = int(f_obs.pop("_tx_physical_read_operations", 0) or 0)
+            _issued_ids = list(f_obs.pop("_issued_receipt_ids", None) or [])
+            if rec_receipt_map:
+                focus_rcpt = next(iter(rec_receipt_map.values()))
+            elif receipt_rejection_reason is None:
+                receipt_rejection_reason = "no_measured_physical_reads"
 
             # Deduplicate collected_evidence_records by evidence_id
             existing_ids = {r.evidence_id for r in self.collected_evidence_records}
@@ -2762,9 +2773,20 @@ class AdaptiveInvestigationSession:
             unverified_ids: List[str] = []
 
             for rec in f_recs:
+                # Per-record provenance: cached or unmeasured records NEVER inherit a fresh record's receipt
+                rec_raw = rec.raw_details if isinstance(rec.raw_details, dict) else {}
+                rec_reused = bool(rec_raw.get("reused_from_cache", False))
+                rec_measured_bytes = int(rec_raw.get("measured_bytes_read") or 0)
+                rec_measured_ops = int(rec_raw.get("physical_read_operations") or 0)
+                own_rcpt = rec_receipt_map.get(rec.evidence_id)
+                rec_rcpt = (
+                    own_rcpt
+                    if (own_rcpt is not None and not rec_reused and rec_measured_bytes > 0 and rec_measured_ops > 0)
+                    else None
+                )
                 st_str, eff_prov = self._admit_focus_record_to_ledger(
                     rec,
-                    focus_rcpt=focus_rcpt,
+                    focus_rcpt=rec_rcpt,
                     capture_epoch=cur_epoch,
                     nature=NATURE_OBSERVATION,
                 )
@@ -2788,6 +2810,9 @@ class AdaptiveInvestigationSession:
                 src_ids = list(rel.get("source_evidence_ids") or [])
                 _rel_k = f"{self.investigation_id}:{cur_epoch}:{rel.get('buffer')}:{rel.get('tid')}:{rel_idx}"
                 rel_id = f"ev_focus_rel_{_hl.sha256(_rel_k.encode('utf-8')).hexdigest()[:10]}"
+                rel_all_auth = bool(src_ids) and all(sid in authoritative_ids for sid in src_ids)
+                primary_parent_rcpt = rec_receipt_map.get(src_ids[0]) if src_ids else None
+                rel_rcpt = primary_parent_rcpt if (primary_parent_rcpt is not None and rel_all_auth) else None
                 rel_rec = RuntimeEvidenceRecord(
                     evidence_id=rel_id,
                     collection_method="focus_derived_relationship",
@@ -2797,13 +2822,16 @@ class AdaptiveInvestigationSession:
                     collection_scope="FOCUSED_RELATIONSHIP",
                     collection_status="SUCCESS",
                     limitations=["Derived from same physical capture; not independent corroboration"],
-                    provenance_class="LIVE_RUNTIME_CAPTURE",
+                    provenance_class="LIVE_RUNTIME_CAPTURE" if rel_rcpt is not None else PROVENANCE_CLASS_IMPORTED_UNVERIFIED,
                     raw_details={
                         **rel,
                         "focus_digest": f_obs.get("focus_digest"),
                         "capture_epoch": cur_epoch,
                         "derived_from_same_capture": True,
                         "parent_evidence_ids": src_ids,
+                        "measured_bytes_read": 0,
+                        "estimated_bytes_read": 0,
+                        "physical_read_operations": 0,
                     },
                 )
                 if rel_id not in existing_ids:
@@ -2812,7 +2840,7 @@ class AdaptiveInvestigationSession:
                 rel["evidence_id"] = rel_id
                 st_r, eff_p = self._admit_focus_record_to_ledger(
                     rel_rec,
-                    focus_rcpt=focus_rcpt,
+                    focus_rcpt=rel_rcpt,
                     capture_epoch=cur_epoch,
                     nature=NATURE_INFERENCE,
                     parent_evidence_ids=src_ids,
@@ -2898,6 +2926,10 @@ class AdaptiveInvestigationSession:
                     "authoritative_ids": authoritative_ids,
                     "unverified_ids": unverified_ids,
                     "has_production_receipt": bool(focus_rcpt is not None),
+                    "receipt_id": getattr(focus_rcpt, "receipt_id", None) if focus_rcpt is not None else None,
+                    "tx_measured_bytes_read": tx_measured_bytes,
+                    "tx_physical_read_operations": tx_measured_ops,
+                    "receipt_rejection_reason": receipt_rejection_reason,
                 }
                 # Never mark status="applied" if any focus observation was rejected by EvidenceLedger or unresolved!
                 if insp_n > 0 and unres_n == 0 and not rejected_ids and adm_ok_n > 0:

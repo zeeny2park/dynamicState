@@ -2214,9 +2214,15 @@ def render_human_report(result: Dict[str, Any], report: Optional[Dict[str, Any]]
             )
         _cc = _fs.get("collection_cost") or {}
         if _cc:
+            _m_bytes = _cc.get("measured_bytes_read", _cc.get("bytes_read", 0))
+            _e_bytes = _cc.get("estimated_bytes_read", 0)
+            _p_ops = _cc.get("physical_read_operations", _cc.get("physical_reads", 0))
+            _r_cmds = _cc.get("remote_command_count", 0)
+            _c_reuse = _cc.get("cache_reuse_count", _cc.get("reused_reads", 0))
             _fl.append(
-                f"- collection_cost: bytes={_cc.get('bytes_read', 0)}, latency_ms={_cc.get('latency_ms', 0)}, "
-                f"physical_reads={_cc.get('physical_reads', 0)}, reused_reads={_cc.get('reused_reads', 0)}"
+                f"- collection_cost: measured_bytes={_m_bytes}, estimated_bytes={_e_bytes}, "
+                f"physical_ops={_p_ops}, remote_cmds={_r_cmds}, cache_reuse={_c_reuse}, "
+                f"latency_ms={_cc.get('latency_ms', 0)}"
             )
         _evs = list(_fs.get("evidence_ids") or [])
         if _evs:

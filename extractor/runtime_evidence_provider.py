@@ -814,6 +814,9 @@ class RuntimeEvidenceProvider:
                 ev_records.append(rec)
                 return {"status": "BUDGET_EXHAUSTED", "error": reason}, ev_records
 
+        _mb0 = int(getattr(self.adapter, "physical_bytes_read", 0) or 0)
+        _mo0 = int(getattr(self.adapter, "physical_reads_count", 0) or 0)
+        _rc0 = int(getattr(self.adapter, "remote_command_count", 0) or 0)
         try:
             res = self.watch_manager.evaluate_symbol_paths(
                 pid=pid,
@@ -821,21 +824,29 @@ class RuntimeEvidenceProvider:
                 expressions=[expression],
                 adapter=self.adapter,
             )
+            _d_measured = max(0, int(getattr(self.adapter, "physical_bytes_read", 0) or 0) - _mb0)
+            _d_ops = max(0, int(getattr(self.adapter, "physical_reads_count", 0) or 0) - _mo0)
+            _d_rcmd = max(0, int(getattr(self.adapter, "remote_command_count", 0) or 0) - _rc0)
+
             results = res.get("results", [])
-            val_item = results[0] if results else {}
+            val_item = dict(results[0]) if results and isinstance(results[0], dict) else {}
+            val_item["_measured_bytes_read"] = _d_measured
+            val_item["_physical_read_operations"] = _d_ops
+            val_item["_remote_command_count"] = _d_rcmd
             status_str = val_item.get("status", "NOT_FOUND")
             obs_val = val_item.get("value")
             addr_int = val_item.get("address_int")
 
-            approx_bytes = max(128, len(str(obs_val).encode("utf-8", errors="replace"))) if obs_val is not None else 64
+            est_bytes = max(128, len(str(obs_val).encode("utf-8", errors="replace"))) if obs_val is not None else 64
+            val_item["_estimated_bytes_read"] = est_bytes
             if self.budget_tracker and res_id:
                 self.budget_tracker.reconcile_reservation(
                     res_id,
-                    actual_bytes_read=None,
-                    conservative_estimate_bytes=approx_bytes,
+                    actual_bytes_read=(_d_measured if _d_measured > 0 else None),
+                    conservative_estimate_bytes=est_bytes,
                     latency_us=max(100.0, (time.monotonic_ns() - t0) / 1000.0),
                     is_failure=(status_str != "OBSERVED"),
-                    physical_reads=0,
+                    physical_reads=_d_ops,
                 )
                 self.budget_tracker.record_sample(profile_id="evaluate_dwarf_expression")
                 res_id = None
@@ -1192,23 +1203,31 @@ class RuntimeEvidenceProvider:
             oldest = next(iter(self._focus_epoch_cache))
             self._focus_epoch_cache.pop(oldest, None)
 
+    def _adapter_read_snapshot(self) -> Tuple[int, int, int]:
+        return (
+            int(getattr(self.adapter, "physical_bytes_read", 0) or 0),
+            int(getattr(self.adapter, "physical_reads_count", 0) or 0),
+            int(getattr(self.adapter, "remote_command_count", 0) or 0),
+        )
+
     def _read_selected_tid_samples(
         self,
         pid: int,
         valid_tids: List[int],
         ident_key: Tuple[Any, ...],
         epoch_id: Any,
-    ) -> Tuple[Dict[int, Dict[str, Any]], str, bool, int, float]:
+    ) -> Tuple[Dict[int, Dict[str, Any]], str, bool, Dict[str, int], float]:
         """Acquire thread samples for selected TIDs with per-TID preference and epoch reuse.
 
-        Returns (samples_by_tid, sampling_mode, reused_from_cache, bytes_est, latency_ms).
+        Strictly separates measured adapter bytes/ops from estimated bytes and cache reuse.
         """
         t0 = time.monotonic()
         samples_by_tid: Dict[int, Dict[str, Any]] = {}
+        zero_metrics = {"measured_bytes_read": 0, "estimated_bytes_read": 0, "physical_read_operations": 0, "remote_command_count": 0}
         if not valid_tids:
-            return samples_by_tid, "none", False, 0, 0.0
+            return samples_by_tid, "none", False, zero_metrics, 0.0
 
-        # 1. Check epoch cache first (never reuse across different target identity or epoch)
+        # 1. Epoch cache hit: ZERO physical reads, ZERO budget deduction
         ep_key = (ident_key, epoch_id, "thread_samples")
         cached = self._focus_epoch_cache.get(ep_key)
         if isinstance(cached, dict):
@@ -1216,9 +1235,9 @@ class RuntimeEvidenceProvider:
                 if tid in cached:
                     samples_by_tid[tid] = dict(cached[tid])
             if len(samples_by_tid) == len(valid_tids):
-                return samples_by_tid, "epoch_cache_reused", True, 0, round((time.monotonic() - t0) * 1000.0, 3)
+                return samples_by_tid, "epoch_cache_reused", True, zero_metrics, round((time.monotonic() - t0) * 1000.0, 3)
 
-        # 2. Check if adapter exposes a per-TID filtered sampling interface
+        # 2. Per-TID filtered sampling interface if exposed by adapter
         if hasattr(self.adapter, "read_thread_sample"):
             res_id = None
             if self.budget_tracker:
@@ -1229,30 +1248,36 @@ class RuntimeEvidenceProvider:
                     profile_id="focus_thread_sampling",
                 )
                 if not allowed:
-                    return {}, "budget_exhausted", False, 0, round((time.monotonic() - t0) * 1000.0, 3)
+                    return {}, "budget_exhausted", False, zero_metrics, round((time.monotonic() - t0) * 1000.0, 3)
+            b0, o0, r0 = self._adapter_read_snapshot()
             try:
                 for tid in valid_tids:
                     row = self.adapter.read_thread_sample(int(pid), int(tid))
                     if isinstance(row, dict):
                         samples_by_tid[int(tid)] = dict(row)
+                b1, o1, r1 = self._adapter_read_snapshot()
+                d_b, d_o, d_r = max(0, b1 - b0), max(0, o1 - o0), max(0, r1 - r0)
+                est_b = max(256, 512 * len(samples_by_tid))
                 lat_ms = round((time.monotonic() - t0) * 1000.0, 3)
-                b_est = max(256, 512 * len(samples_by_tid))
                 if self.budget_tracker and res_id:
                     self.budget_tracker.reconcile_reservation(
-                        res_id, actual_bytes_read=b_est, conservative_estimate_bytes=b_est,
-                        latency_us=max(100.0, lat_ms * 1000.0), is_failure=(not samples_by_tid), physical_reads=len(samples_by_tid),
+                        res_id, actual_bytes_read=(d_b if d_b > 0 else None), conservative_estimate_bytes=est_b,
+                        latency_us=max(100.0, lat_ms * 1000.0), is_failure=(not samples_by_tid), physical_reads=d_o,
                     )
                     self.budget_tracker.record_sample(profile_id="focus_thread_sampling")
                 if samples_by_tid:
                     merged = dict(cached) if isinstance(cached, dict) else {}
                     merged.update(samples_by_tid)
                     self._put_focus_cache(ep_key, merged)
-                return samples_by_tid, "per_tid_filtered", False, b_est, lat_ms
+                return samples_by_tid, "per_tid_filtered", False, {
+                    "measured_bytes_read": d_b, "estimated_bytes_read": (0 if d_b > 0 else est_b),
+                    "physical_read_operations": d_o, "remote_command_count": d_r,
+                }, lat_ms
             except Exception:
                 if self.budget_tracker and res_id:
                     self.budget_tracker.release_reservation(res_id)
 
-        # 3. Check if read_thread_samples accepts a tids= keyword filter
+        # 3. read_thread_samples (preferring tids= filter if supported, else bounded process-wide fallback)
         if hasattr(self.adapter, "read_thread_samples"):
             import inspect
             try:
@@ -1270,13 +1295,16 @@ class RuntimeEvidenceProvider:
                     profile_id="focus_thread_sampling",
                 )
                 if not allowed:
-                    return {}, "budget_exhausted", False, 0, round((time.monotonic() - t0) * 1000.0, 3)
+                    return {}, "budget_exhausted", False, zero_metrics, round((time.monotonic() - t0) * 1000.0, 3)
+            b0, o0, r0 = self._adapter_read_snapshot()
             try:
                 raw_samples = (
                     self.adapter.read_thread_samples(int(pid), tids=list(valid_tids))
                     if has_tids_kw
                     else self.adapter.read_thread_samples(int(pid))
                 ) or []
+                b1, o1, r1 = self._adapter_read_snapshot()
+                d_b, d_o, d_r = max(0, b1 - b0), max(0, o1 - o0), max(0, r1 - r0)
                 all_by_tid: Dict[int, Dict[str, Any]] = {}
                 for s in raw_samples:
                     if isinstance(s, dict) and s.get("tid") is not None:
@@ -1284,23 +1312,26 @@ class RuntimeEvidenceProvider:
                         all_by_tid[st_tid] = dict(s)
                         if st_tid in valid_tids:
                             samples_by_tid[st_tid] = dict(s)
+                est_b = max(512, 256 * len(all_by_tid))
                 lat_ms = round((time.monotonic() - t0) * 1000.0, 3)
-                b_est = max(512, 256 * len(all_by_tid))
                 if self.budget_tracker and res_id:
                     self.budget_tracker.reconcile_reservation(
-                        res_id, actual_bytes_read=b_est, conservative_estimate_bytes=b_est,
-                        latency_us=max(100.0, lat_ms * 1000.0), is_failure=(not samples_by_tid), physical_reads=1,
+                        res_id, actual_bytes_read=(d_b if d_b > 0 else None), conservative_estimate_bytes=est_b,
+                        latency_us=max(100.0, lat_ms * 1000.0), is_failure=(not samples_by_tid), physical_reads=d_o,
                     )
                     self.budget_tracker.record_sample(profile_id="focus_thread_sampling")
                 if all_by_tid:
                     self._put_focus_cache(ep_key, all_by_tid)
                 mode = "per_tid_filtered" if has_tids_kw else "process_wide_filtered"
-                return samples_by_tid, mode, False, b_est, lat_ms
+                return samples_by_tid, mode, False, {
+                    "measured_bytes_read": d_b, "estimated_bytes_read": (0 if d_b > 0 else est_b),
+                    "physical_read_operations": d_o, "remote_command_count": d_r,
+                }, lat_ms
             except Exception:
                 if self.budget_tracker and res_id:
                     self.budget_tracker.release_reservation(res_id)
 
-        return {}, "unavailable", False, 0, round((time.monotonic() - t0) * 1000.0, 3)
+        return {}, "unavailable", False, zero_metrics, round((time.monotonic() - t0) * 1000.0, 3)
 
     def collect_focus_observations(
         self,
@@ -1310,14 +1341,18 @@ class RuntimeEvidenceProvider:
         *,
         epoch_id: Optional[Any] = None,
         session_id: Optional[str] = None,
+        ledger_session_id: Optional[str] = None,
+        companion_build_id: Optional[str] = None,
+        allow_receipts: bool = False,
     ) -> Tuple[Dict[str, Any], List[RuntimeEvidenceRecord]]:
-        """Actively collect bounded, zero-stop, budget-accounted runtime evidence for selected buffers and TIDs.
+        """Collect bounded, zero-stop, strictly-measured runtime evidence for selected buffers and TIDs.
 
-        - Cache identity binds to full target identity tuple (host, boot_id, pid, start_time, build_id) + epoch_id;
-          never reuses stale observations across identity or epoch changes and never caches failures.
-        - Accounts for buffer reads, thread sampling, callstack inspections, and owner lookups via
-          ``ObservationBudgetTracker``; preserves partial evidence on budget exhaustion or per-target failure.
-        - Links derived Buffer-to-Thread relationships to the exact source Buffer and Thread evidence IDs.
+        Strictly separates:
+        - measured_bytes_read (actual adapter physical read delta ONLY)
+        - estimated_bytes_read (conservative estimate; NEVER converted into measured bytes)
+        - physical_read_operations (actual adapter physical read op delta ONLY)
+        - remote_command_count (actual SSH/remote command delta ONLY)
+        - cache_reuse_count (exact cache hit count; NEVER increments physical reads)
         """
         import hashlib as _hl
         from .preflight_focus import validate_live_tids
@@ -1340,9 +1375,11 @@ class RuntimeEvidenceProvider:
         observed_relationships: List[Dict[str, Any]] = []
         executed_checks: List[str] = []
 
-        physical_reads = 0
-        reused_reads = 0
-        total_bytes_est = 0
+        measured_bytes_total = 0
+        estimated_bytes_total = 0
+        physical_ops_total = 0
+        remote_cmds_total = 0
+        cache_reuse_count = 0
         budget_exhausted = False
         thread_sampling_mode = "none"
 
@@ -1350,43 +1387,112 @@ class RuntimeEvidenceProvider:
             raw_k = f"{session_id or 'sess'}:{epoch_id}:{focus_digest}:{kind}:{target_label}"
             return f"ev_focus_{_hl.sha256(raw_k.encode('utf-8')).hexdigest()[:12]}"
 
-        # 1. Selected buffer/slot collection (epoch + identity deduplicated, failures never cached)
+        tx_measured_bytes_total = 0
+        tx_measured_ops_total = 0
+        issued_receipts: List[Any] = []
+        rec_receipt_by_id: Dict[str, Any] = {}
+        eff_tx_sid = ledger_session_id or session_id or f"focus_{pid}"
+        eff_bid = companion_build_id or dbg_meta.get("build_id")
+
+        def _begin_obs_tx(tag: str) -> Any:
+            if not allow_receipts or not hasattr(self.adapter, "begin_capture_transaction"):
+                return None
+            try:
+                return self.adapter.begin_capture_transaction(
+                    session_id=eff_tx_sid,
+                    pid=int(pid),
+                    operation_type="diagnostic",
+                    snapshot_binding=f"snap_{eff_tx_sid}_focus_ep{epoch_id}_{tag}",
+                    require_lifecycle_persistence=False,
+                )
+            except Exception:
+                return None
+
+        def _finish_obs_tx(tx: Any) -> Tuple[Any, int, int]:
+            nonlocal tx_measured_bytes_total, tx_measured_ops_total
+            if tx is None:
+                return None, 0, 0
+            tb = int(getattr(tx, "physical_bytes_read", 0) or 0)
+            to = int(getattr(tx, "physical_reads_count", 0) or 0)
+            tx_measured_bytes_total += tb
+            tx_measured_ops_total += to
+            if tb > 0 and to > 0:
+                try:
+                    committed = self.adapter.commit_capture_transaction(tx)
+                    if hasattr(self.adapter, "issue_live_receipt_for_session"):
+                        rcpt = self.adapter.issue_live_receipt_for_session(
+                            session_id=eff_tx_sid,
+                            pid=int(pid),
+                            snapshot_binding=committed.snapshot_binding,
+                            companion_build_id=eff_bid,
+                            transaction=committed,
+                        )
+                        if rcpt is not None:
+                            issued_receipts.append(rcpt)
+                        return rcpt, tb, to
+                except Exception:
+                    try:
+                        self.adapter.rollback_capture_transaction(tx, "Focus observation transaction commit failed")
+                    except Exception:
+                        pass
+                    return None, tb, to
+            else:
+                try:
+                    self.adapter.rollback_capture_transaction(tx, "No adapter-measured physical reads executed")
+                except Exception:
+                    pass
+            return None, tb, to
+
+        # 1. Selected buffer/slot collection
         buf_ev_id_by_expr: Dict[str, str] = {}
         for b in sel_buffers:
             expr = str(b.get("expression") or b.get("symbol_path") or "").strip()
             if not expr:
                 continue
-            if self.budget_tracker and not self.budget_tracker.can_continue():
-                budget_exhausted = True
-                unresolved_buffers.append({
-                    "expression": expr,
-                    "slot_index": b.get("slot_index"),
-                    "reason": f"BUDGET_EXHAUSTED: {self.budget_tracker.exhaustion_reason}",
-                    "evidence_ids": [],
-                })
-                continue
-
             cache_k = (ident_key, epoch_id, f"buf:{expr}")
+            buf_rcpt = None
             cached_entry = self._focus_epoch_cache.get(cache_k)
             if cached_entry is not None:
                 val_item, b_recs_orig = cached_entry
-                reused_reads += 1
+                cache_reuse_count += 1
                 reused_flag = True
-                # Clone records with deterministic IDs for this session/epoch
+                rec_measured_b = 0
+                rec_measured_ops = 0
+                rec_est_b = 0
                 b_recs = [RuntimeEvidenceRecord.from_dict(r.to_dict()) for r in b_recs_orig]
             else:
+                if self.budget_tracker and not self.budget_tracker.can_continue():
+                    budget_exhausted = True
+                    unresolved_buffers.append({
+                        "expression": expr,
+                        "slot_index": b.get("slot_index"),
+                        "reason": f"BUDGET_EXHAUSTED: {self.budget_tracker.exhaustion_reason}",
+                        "evidence_ids": [],
+                    })
+                    continue
+                buf_tx = _begin_obs_tx(f"buf_{len(inspected_buffers)}")
                 val_item, b_recs = self.evaluate_dwarf_expression(int(pid), companion_elf or "", expr)
-                physical_reads += 1
+                buf_rcpt, _tb, _to = _finish_obs_tx(buf_tx)
                 reused_flag = False
+                rec_measured_b = int((val_item or {}).get("_measured_bytes_read") or 0)
+                rec_measured_ops = int((val_item or {}).get("_physical_read_operations") or 0)
+                rec_remote_cmds = int((val_item or {}).get("_remote_command_count") or 0)
+                rec_est_b = int((val_item or {}).get("_estimated_bytes_read") or 0)
+                measured_bytes_total += rec_measured_b
+                physical_ops_total += rec_measured_ops
+                remote_cmds_total += rec_remote_cmds
+                if rec_measured_b == 0 and rec_est_b > 0:
+                    estimated_bytes_total += rec_est_b
                 st_u = str((val_item or {}).get("status") or "").upper()
                 if st_u == "OBSERVED" or ((val_item or {}).get("value") is not None and st_u not in ("ERROR", "NOT_FOUND", "BUDGET_EXHAUSTED")):
                     self._put_focus_cache(cache_k, (val_item, [RuntimeEvidenceRecord.from_dict(r.to_dict()) for r in b_recs]))
-                    total_bytes_est += max(128, len(str((val_item or {}).get("value")).encode("utf-8", errors="replace")))
 
             executed_checks.append(f"FOCUS_BUFFER:{expr}")
             stable_id = _stable_ev_id("buf", expr)
             for idx_r, r in enumerate(b_recs):
                 r.evidence_id = stable_id if idx_r == 0 else f"{stable_id}_{idx_r}"
+                if idx_r == 0 and buf_rcpt is not None and not reused_flag and rec_measured_b > 0 and rec_measured_ops > 0:
+                    rec_receipt_by_id[r.evidence_id] = buf_rcpt
                 if not isinstance(r.raw_details, dict):
                     r.raw_details = {}
                 r.raw_details.update({
@@ -1394,6 +1500,9 @@ class RuntimeEvidenceProvider:
                     "selection_origin": sel_origin,
                     "capture_epoch": epoch_id,
                     "reused_from_cache": reused_flag,
+                    "measured_bytes_read": rec_measured_b,
+                    "estimated_bytes_read": rec_est_b,
+                    "physical_read_operations": rec_measured_ops,
                     "pool_expression": b.get("pool_expression"),
                     "slot_index": b.get("slot_index"),
                     "requested_type_name": b.get("type_name"),
@@ -1422,6 +1531,9 @@ class RuntimeEvidenceProvider:
                     "fields": extracted_fields,
                     "evidence_ids": [r.evidence_id for r in b_recs],
                     "reused_from_cache": reused_flag,
+                    "measured_bytes_read": rec_measured_b,
+                    "estimated_bytes_read": rec_est_b,
+                    "physical_read_operations": rec_measured_ops,
                     "capture_epoch": epoch_id,
                     "status": "OBSERVED",
                 })
@@ -1433,7 +1545,7 @@ class RuntimeEvidenceProvider:
                     "evidence_ids": [r.evidence_id for r in b_recs],
                 })
 
-        # 2. Selected TID collection (per-TID preference, epoch cache reuse, budget-accounted)
+        # 2. Selected TID collection
         thr_ev_id_by_tid: Dict[int, str] = {}
         if sel_threads:
             req_tids = [int(t["tid"]) for t in sel_threads if t.get("tid") is not None]
@@ -1452,41 +1564,44 @@ class RuntimeEvidenceProvider:
                     limitations=[reason],
                     provenance_class=PROVENANCE_LIVE_RUNTIME_CAPTURE,
                     raw_details={
-                        "tid": bad_tid,
-                        "focus_digest": focus_digest,
-                        "capture_epoch": epoch_id,
-                        "error": reason,
+                        "tid": bad_tid, "focus_digest": focus_digest, "capture_epoch": epoch_id,
+                        "reused_from_cache": False, "measured_bytes_read": 0, "estimated_bytes_read": 0,
+                        "physical_read_operations": 0, "error": reason,
                     },
                 ))
 
-            samples_by_tid, thread_sampling_mode, samp_reused, samp_bytes, _samp_ms = self._read_selected_tid_samples(
+            samples_by_tid, thread_sampling_mode, samp_reused, samp_m, _samp_ms = self._read_selected_tid_samples(
                 int(pid), valid_tids, ident_key, epoch_id
             )
             if samp_reused:
-                reused_reads += 1
-            elif thread_sampling_mode not in ("none", "unavailable", "budget_exhausted"):
-                physical_reads += 1
-                total_bytes_est += samp_bytes
+                cache_reuse_count += 1
+            else:
+                measured_bytes_total += samp_m["measured_bytes_read"]
+                estimated_bytes_total += samp_m["estimated_bytes_read"]
+                physical_ops_total += samp_m["physical_read_operations"]
+                remote_cmds_total += samp_m["remote_command_count"]
             if thread_sampling_mode == "budget_exhausted":
                 budget_exhausted = True
 
             for tid in valid_tids:
-                if self.budget_tracker and not self.budget_tracker.can_continue():
-                    budget_exhausted = True
-                    unresolved_threads.append({
-                        "tid": int(tid),
-                        "reason": f"BUDGET_EXHAUSTED: {self.budget_tracker.exhaustion_reason}",
-                    })
-                    continue
-
-                executed_checks.append(f"FOCUS_THREAD:{tid}")
                 cache_k = (ident_key, epoch_id, f"tid_cs:{tid}")
                 cached_cs = self._focus_epoch_cache.get(cache_k)
+                thr_rcpt = None
+                cs_measured_b = 0
+                cs_measured_ops = 0
+                cs_est_b = 0
                 if cached_cs is not None:
                     t_info, t_err = cached_cs
                     cs_reused = True
-                    reused_reads += 1
+                    cache_reuse_count += 1
                 else:
+                    if self.budget_tracker and not self.budget_tracker.can_continue():
+                        budget_exhausted = True
+                        unresolved_threads.append({
+                            "tid": int(tid),
+                            "reason": f"BUDGET_EXHAUSTED: {self.budget_tracker.exhaustion_reason}",
+                        })
+                        continue
                     t_info, t_err = None, None
                     cs_reused = False
                     res_id = None
@@ -1502,12 +1617,15 @@ class RuntimeEvidenceProvider:
                             budget_exhausted = True
                             unresolved_threads.append({"tid": int(tid), "reason": f"BUDGET_EXHAUSTED: {b_reason}"})
                             continue
+                    thr_tx = _begin_obs_tx(f"tid_{int(tid)}")
+                    b0, o0, r0 = self._adapter_read_snapshot()
                     try:
                         cs_kwargs: Dict[str, Any] = {
                             "pid": int(pid),
                             "companion_elf_path": companion_elf or "",
                             "tid": int(tid),
                             "max_frames": 12,
+                            "adapter": self.adapter,
                         }
                         if hasattr(self.adapter, "is_remote") and self.adapter.is_remote():
                             cs_kwargs["remote_host"] = getattr(self.adapter, "host", None)
@@ -1516,14 +1634,25 @@ class RuntimeEvidenceProvider:
                             cs_kwargs["ssh_key"] = getattr(self.adapter, "ssh_key", None)
                             cs_kwargs["ssh_proxy_jump"] = getattr(self.adapter, "proxy_jump", None)
                         t_info = self.watch_manager.inspect_thread_callstacks_and_locks(**cs_kwargs)
-                        physical_reads += 1
-                        cs_bytes = max(512, len(str(t_info).encode("utf-8", errors="replace")))
-                        total_bytes_est += cs_bytes
+                        b1, o1, r1 = self._adapter_read_snapshot()
+                        thr_rcpt, _tb, _to = _finish_obs_tx(thr_tx)
+                        cs_measured_b = max(0, b1 - b0)
+                        cs_measured_ops = max(0, o1 - o0)
+                        cs_rcmd = max(0, r1 - r0)
+                        cs_est_b = 0 if cs_measured_b > 0 else max(512, len(str(t_info).encode("utf-8", errors="replace")))
+                        measured_bytes_total += cs_measured_b
+                        physical_ops_total += cs_measured_ops
+                        remote_cmds_total += cs_rcmd
+                        if cs_measured_b == 0 and cs_est_b > 0:
+                            estimated_bytes_total += cs_est_b
                         if self.budget_tracker and res_id:
                             self.budget_tracker.reconcile_reservation(
-                                res_id, actual_bytes_read=cs_bytes, conservative_estimate_bytes=cs_bytes,
+                                res_id,
+                                actual_bytes_read=(cs_measured_b if cs_measured_b > 0 else None),
+                                conservative_estimate_bytes=cs_est_b,
                                 latency_us=max(100.0, (time.monotonic() - t_cs0) * 1e6),
-                                is_failure=False, physical_reads=1,
+                                is_failure=False,
+                                physical_reads=cs_measured_ops,
                             )
                             self.budget_tracker.record_sample(profile_id="focus_thread_callstack")
                             res_id = None
@@ -1531,12 +1660,23 @@ class RuntimeEvidenceProvider:
                             self._put_focus_cache(cache_k, (t_info, None))
                     except Exception as exc:
                         t_err = f"{type(exc).__name__}: {exc}"
+                        if thr_tx is not None:
+                            try:
+                                self.adapter.rollback_capture_transaction(thr_tx, f"Thread callstack error: {type(exc).__name__}")
+                            except Exception:
+                                pass
                         if self.budget_tracker and res_id:
                             self.budget_tracker.release_reservation(res_id)
 
+                executed_checks.append(f"FOCUS_THREAD:{tid}")
                 thr_rows = (t_info or {}).get("threads") if isinstance(t_info, dict) else []
                 matched_row = next((r for r in (thr_rows or []) if isinstance(r, dict) and int(r.get("tid") or 0) == int(tid)), None)
                 sample_row = samples_by_tid.get(int(tid)) or {}
+
+                # Per-record measured bytes = callstack measured bytes + sample measured bytes (if fresh)
+                rec_t_measured_b = cs_measured_b + (0 if samp_reused else samp_m["measured_bytes_read"])
+                rec_t_measured_ops = cs_measured_ops + (0 if samp_reused else samp_m["physical_read_operations"])
+                rec_t_reused = bool(cs_reused and (samp_reused or not sample_row))
 
                 if matched_row is not None or sample_row:
                     frames = (matched_row or {}).get("frames") or (matched_row or {}).get("callstack") or []
@@ -1556,7 +1696,10 @@ class RuntimeEvidenceProvider:
                         "lock_addr": (matched_row or {}).get("lock_addr") or (matched_row or {}).get("mutex_addr"),
                         "syscall": sample_row.get("syscall") or (matched_row or {}).get("syscall"),
                         "sampling_mode": thread_sampling_mode,
-                        "reused_from_cache": bool(cs_reused or samp_reused),
+                        "reused_from_cache": rec_t_reused,
+                        "measured_bytes_read": rec_t_measured_b,
+                        "estimated_bytes_read": cs_est_b + samp_m["estimated_bytes_read"],
+                        "physical_read_operations": rec_t_measured_ops,
                         "capture_epoch": epoch_id,
                         "focus_digest": focus_digest,
                         "selection_origin": sel_origin,
@@ -1577,6 +1720,8 @@ class RuntimeEvidenceProvider:
                         provenance_class=PROVENANCE_LIVE_RUNTIME_CAPTURE,
                         raw_details=obs_payload,
                     )
+                    if thr_rcpt is not None and not rec_t_reused and rec_t_measured_b > 0 and rec_t_measured_ops > 0:
+                        rec_receipt_by_id[t_ev_id] = thr_rcpt
                     all_records.append(rec)
                     inspected_threads.append({
                         **obs_payload,
@@ -1596,10 +1741,14 @@ class RuntimeEvidenceProvider:
                         collection_status=COLLECTION_STATUS_FAILED,
                         limitations=[reason],
                         provenance_class=PROVENANCE_LIVE_RUNTIME_CAPTURE,
-                        raw_details={"tid": int(tid), "focus_digest": focus_digest, "capture_epoch": epoch_id, "error": reason},
+                        raw_details={
+                            "tid": int(tid), "focus_digest": focus_digest, "capture_epoch": epoch_id,
+                            "reused_from_cache": False, "measured_bytes_read": 0, "estimated_bytes_read": 0,
+                            "physical_read_operations": 0, "error": reason,
+                        },
                     ))
 
-        # 3. Combined buffer + thread derived relationship verification referencing source evidence IDs
+        # 3. Combined buffer + thread derived relationship verification
         if inspected_buffers and inspected_threads:
             inspected_tid_set = {int(t["tid"]) for t in inspected_threads}
             for ib in inspected_buffers:
@@ -1617,14 +1766,14 @@ class RuntimeEvidenceProvider:
                         "derived_from_same_capture": True,
                         "source_evidence_ids": [x for x in (buf_src_id, thr_src_id) if x],
                     })
-                if self.budget_tracker and not self.budget_tracker.can_continue():
-                    budget_exhausted = True
-                    continue
                 own_k = (ident_key, epoch_id, f"own:{expr}")
                 if own_k in self._focus_epoch_cache:
                     own_res = self._focus_epoch_cache[own_k]
-                    reused_reads += 1
+                    cache_reuse_count += 1
                 else:
+                    if self.budget_tracker and not self.budget_tracker.can_continue():
+                        budget_exhausted = True
+                        continue
                     own_res = None
                     res_id = None
                     t_o0 = time.monotonic()
@@ -1638,11 +1787,13 @@ class RuntimeEvidenceProvider:
                         if not allowed:
                             budget_exhausted = True
                             continue
+                    b0, o0, r0 = self._adapter_read_snapshot()
                     try:
                         own_kwargs: Dict[str, Any] = {
                             "pid": int(pid),
                             "companion_elf_path": companion_elf or "",
                             "target_expression": expr,
+                            "adapter": self.adapter,
                         }
                         if hasattr(self.adapter, "is_remote") and self.adapter.is_remote():
                             own_kwargs["remote_host"] = getattr(self.adapter, "host", None)
@@ -1651,14 +1802,22 @@ class RuntimeEvidenceProvider:
                             own_kwargs["ssh_key"] = getattr(self.adapter, "ssh_key", None)
                             own_kwargs["ssh_proxy_jump"] = getattr(self.adapter, "proxy_jump", None)
                         own_res = self.watch_manager.find_symbol_owners_and_threads(**own_kwargs)
-                        physical_reads += 1
-                        o_bytes = max(512, len(str(own_res).encode("utf-8", errors="replace")))
-                        total_bytes_est += o_bytes
+                        b1, o1, r1 = self._adapter_read_snapshot()
+                        o_meas_b, o_meas_ops, o_rcmd = max(0, b1 - b0), max(0, o1 - o0), max(0, r1 - r0)
+                        o_est_b = 0 if o_meas_b > 0 else max(512, len(str(own_res).encode("utf-8", errors="replace")))
+                        measured_bytes_total += o_meas_b
+                        physical_ops_total += o_meas_ops
+                        remote_cmds_total += o_rcmd
+                        if o_meas_b == 0 and o_est_b > 0:
+                            estimated_bytes_total += o_est_b
                         if self.budget_tracker and res_id:
                             self.budget_tracker.reconcile_reservation(
-                                res_id, actual_bytes_read=o_bytes, conservative_estimate_bytes=o_bytes,
+                                res_id,
+                                actual_bytes_read=(o_meas_b if o_meas_b > 0 else None),
+                                conservative_estimate_bytes=o_est_b,
                                 latency_us=max(100.0, (time.monotonic() - t_o0) * 1e6),
-                                is_failure=False, physical_reads=1,
+                                is_failure=False,
+                                physical_reads=o_meas_ops,
                             )
                             self.budget_tracker.record_sample(profile_id="focus_owner_lookup")
                             res_id = None
@@ -1702,17 +1861,28 @@ class RuntimeEvidenceProvider:
             "thread_sampling_mode": thread_sampling_mode,
             "budget_exhausted": budget_exhausted,
             "cache_reuse": {
-                "physical_reads": physical_reads,
-                "reused_reads": reused_reads,
+                "physical_read_operations": physical_ops_total,
+                "cache_reuse_count": cache_reuse_count,
+                "physical_reads": physical_ops_total,
+                "reused_reads": cache_reuse_count,
             },
             "collection_cost": {
-                "bytes_read": total_bytes_est,
+                "measured_bytes_read": measured_bytes_total,
+                "estimated_bytes_read": estimated_bytes_total,
+                "physical_read_operations": physical_ops_total,
+                "remote_command_count": remote_cmds_total,
+                "cache_reuse_count": cache_reuse_count,
+                "bytes_read": measured_bytes_total,
                 "latency_ms": elapsed_ms,
                 "samples": len(all_records),
-                "physical_reads": physical_reads,
-                "reused_reads": reused_reads,
+                "physical_reads": physical_ops_total,
+                "reused_reads": cache_reuse_count,
             },
             "complete": complete,
+            "_receipt_by_evidence_id": rec_receipt_by_id,
+            "_tx_measured_bytes_read": tx_measured_bytes_total,
+            "_tx_physical_read_operations": tx_measured_ops_total,
+            "_issued_receipt_ids": [getattr(rc, "receipt_id", None) for rc in issued_receipts if getattr(rc, "receipt_id", None)],
         }, all_records
 
     def collect_for_recipe(
