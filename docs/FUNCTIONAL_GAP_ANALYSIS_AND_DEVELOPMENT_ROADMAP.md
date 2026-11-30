@@ -15,6 +15,12 @@
 > - **ENVIRONMENT_VERIFIED**: **BLOCKED** for real remote SSH endpoint (`tests/test_ssh_focus_e2e.py` skipped — no live SSH target in sandbox), `aarch64` cross-build (`aarch64-linux-gnu-gcc` unavailable), GDB 9.2 compatibility (`gdb` unavailable), and GitHub Actions CI (cannot push/trigger workflows from sandbox).
 > - **ACCEPTED**: **CONDITIONAL GO** pending push + GitHub Actions CI (`test.yml`, `embedded-matrix.yml`, `gdb92.yml`) and live SSH target verification.
 
+
+> **Status Update (2026-11-30, Baseline `e1ccc1e` + Phase 1.3 Large-Process Performance & Verdict Reliability):**
+> - **Root Causes Fixed**: (1) `extractor/inspection/threads.py:_apply_exact_source_line` repeated full-file disk scans on every stack frame (23.59s on 102K LOC / 49 threads -> mtime-keyed bounded cache); (2) `extractor/static_location_candidates.py:_build_program` O(F*L) line set scan + `_lock_calls` 392K regex scans (28.22s -> `bisect` + lock keyword fast-path); (3) `extractor/dwarf_indexer.py:resolve_code_address` O(P*F) linear subprogram scan + unbounded `_parse_line_file_table` (4.52s -> O(log F) prefix-max interval index + memoization + wall-clock deadline); (4) `extractor/expert_diagnostic_engine.py:continue_investigation` stale `wall_clock_elapsed_ms` and unreset read-failure ceilings causing resumed runs to stop after 0–4 recipes.
+> - **Large-Process Benchmark (102,045 LOC C++)**: `D_large_100k_48threads` improved from **22.564s (`INCONCLUSIVE`, `BUDGET_EXHAUSTED`)** to **4.880s (`HEALTHY`, 17/17 checks)** (4.62x speedup); `F_large_100k_known_deadlock` improved from **18.882s** to **4.186s (`CONFIRMED_FAULT`)** (4.51x speedup).
+> - **Verification**: `102 passed, 0 failed, 39 subtests passed` (`test_phase1_3_large_process_perf_and_verdict.py`, `test_phase1_2c2_focus_input_contract.py`, `test_mcp_protocol_e2e.py`, `test_target_abi_*`, `test_target_collector.py`). Real remote SSH endpoint, `aarch64` cross-build, GDB 9.2, and GitHub Actions CI remain **ENVIRONMENT_VERIFIED: BLOCKED** in this sandbox -> **CONDITIONAL GO**.
+
 ## 1. Executive Summary
 
 This report delivers a rigorous, source-code-grounded functional gap analysis of the `dynamicState` repository at commit `9a3b684563fc1861acf6d6dd5b73c4fe8e365631`. 

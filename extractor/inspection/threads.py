@@ -177,6 +177,35 @@ def _imp011_thread_summary(res: Optional[Dict[str, Any]], sc_info: Dict[str, Any
     }
 
 
+_SOURCE_FILE_LINE_CACHE: Dict[Tuple[str, int, int], List[str]] = {}
+_SOURCE_FILE_LINE_CACHE_MAX_FILES = 64
+_SOURCE_FILE_LINE_CACHE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _cached_source_line_text(path: str, line_no: int) -> Optional[str]:
+    """Return stripped line text (max 200 chars) for 1-based ``line_no`` using a bounded mtime-keyed cache."""
+    if not path or line_no <= 0:
+        return None
+    st = os.stat(path)
+    key = (path, int(st.st_mtime_ns), int(st.st_size))
+    lines = _SOURCE_FILE_LINE_CACHE.get(key)
+    if lines is None:
+        if st.st_size > _SOURCE_FILE_LINE_CACHE_MAX_BYTES:
+            with open(path, encoding="utf-8", errors="replace") as sf:
+                for n, txt in enumerate(sf, 1):
+                    if n == line_no:
+                        return txt.strip()[:200]
+            return None
+        with open(path, encoding="utf-8", errors="replace") as sf:
+            lines = sf.read().splitlines()
+        if len(_SOURCE_FILE_LINE_CACHE) >= _SOURCE_FILE_LINE_CACHE_MAX_FILES:
+            _SOURCE_FILE_LINE_CACHE.pop(next(iter(_SOURCE_FILE_LINE_CACHE)))
+        _SOURCE_FILE_LINE_CACHE[key] = lines
+    if 1 <= line_no <= len(lines):
+        return lines[line_no - 1].strip()[:200]
+    return None
+
+
 def _apply_exact_source_line(resolved: Dict[str, Any], idx: "DwarfIndex", lookup_lt_pc: int) -> Dict[str, Any]:
     """Replace the definition-line `source_location` of a symbolized frame by the exact line of the
         blocked call / current instruction from the DWARF line table (`lookup_lt_pc` is pc-1 for caller
@@ -199,13 +228,11 @@ def _apply_exact_source_line(resolved: Dict[str, Any], idx: "DwarfIndex", lookup
     out["source_line"] = ln["line"]
     out["source_line_exact"] = True
     out["source_line_basis"] = "DWARF_LINE_TABLE"
-    try:  # the statement text, only when the source file is present on this host
-        with open(ln["path"], encoding="utf-8", errors="replace") as sf:
-            for n, txt in enumerate(sf, 1):
-                if n == ln["line"]:
-                    out["source_line_text"] = txt.strip()[:200]
-                    break
-    except (OSError, KeyError):
+    try:  # the statement text, only when the source file is present on this host (cached per file+mtime)
+        line_txt = _cached_source_line_text(ln["path"], int(ln["line"]))
+        if line_txt is not None:
+            out["source_line_text"] = line_txt
+    except (OSError, KeyError, ValueError, TypeError):
         pass
     chain = ln.get("inlined_chain") or []
     if len(chain) > 1:

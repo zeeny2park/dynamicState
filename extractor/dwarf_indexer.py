@@ -148,30 +148,61 @@ class DwarfIndex:
     def get_type_by_die(self, die_offset: int) -> Optional[DwarfType]:
         return self.types_by_die.get(die_offset)
 
+    def _ensure_subprogram_interval_index(self) -> Tuple[List[int], List[DwarfSubprogram], List[int]]:
+        """Build a sorted low_pc index with prefix max_high_pc for O(log F) PC resolution."""
+        cached = self.__dict__.get("_subp_interval_idx")
+        n_subps = len(self.subprograms)
+        if cached is not None and cached[3] == n_subps:
+            return cached[0], cached[1], cached[2]
+        valid = [s for s in self.subprograms if s.low_pc is not None and s.low_pc > 0]
+        valid.sort(key=lambda s: int(s.low_pc or 0))
+        low_pcs: List[int] = []
+        max_highs: List[int] = []
+        cur_max = 0
+        for s in valid:
+            lp = int(s.low_pc or 0)
+            hp = int(s.high_pc) if s.high_pc is not None else lp
+            if hp > cur_max:
+                cur_max = hp
+            low_pcs.append(lp)
+            max_highs.append(cur_max)
+        self.__dict__["_subp_interval_idx"] = (low_pcs, valid, max_highs, n_subps)
+        return low_pcs, valid, max_highs
+
     def resolve_code_address(self, link_time_pc: int) -> Optional[Dict[str, Any]]:
         """Resolves a link-time instruction/function address to a DWARF subprogram or ELF symbol."""
         if link_time_pc <= 0:
             return None
+        pc_cache = self.__dict__.setdefault("_code_addr_cache", {})
+        if link_time_pc in pc_cache:
+            return pc_cache[link_time_pc]
 
+        import bisect as _bisect
+        low_pcs, sorted_subps, max_highs = self._ensure_subprogram_interval_index()
         best_subp = None
         best_span = None
-        for subp in self.subprograms:
-            if subp.low_pc is None or subp.low_pc <= 0:
-                continue
-            if subp.low_pc == link_time_pc:
-                best_subp = subp
-                best_span = 0
-                break
-            if subp.high_pc is not None and subp.low_pc <= link_time_pc < subp.high_pc:
-                span = subp.high_pc - subp.low_pc
-                if best_span is None or span < best_span:
+        if low_pcs:
+            pos = _bisect.bisect_right(low_pcs, link_time_pc) - 1
+            while pos >= 0 and max_highs[pos] > link_time_pc:
+                subp = sorted_subps[pos]
+                if subp.low_pc == link_time_pc:
                     best_subp = subp
-                    best_span = span
+                    best_span = 0
+                    break
+                if subp.high_pc is not None and subp.low_pc <= link_time_pc < subp.high_pc:
+                    span = subp.high_pc - subp.low_pc
+                    if best_span is None or span < best_span:
+                        best_subp = subp
+                        best_span = span
+                pos -= 1
+            # Handle exact low_pc match when high_pc is None (where max_highs[pos] == link_time_pc)
+            if best_subp is None and pos >= 0 and low_pcs[pos] == link_time_pc:
+                best_subp = sorted_subps[pos]
 
         if best_subp is not None and best_subp.low_pc is not None:
             off = link_time_pc - best_subp.low_pc
             src_loc = f"{best_subp.decl_file}:{best_subp.decl_line}" if best_subp.decl_file else None
-            return {
+            res_d = {
                 "function_name": best_subp.name,
                 "linkage_name": best_subp.linkage_name or best_subp.name,
                 "low_pc": f"0x{best_subp.low_pc:x}",
@@ -183,6 +214,9 @@ class DwarfIndex:
                 "source_location": src_loc,
                 "resolution_source": "DWARF_SUBPROGRAM",
             }
+            if len(pc_cache) < 16384:
+                pc_cache[link_time_pc] = res_d
+            return res_d
 
         # Fallback: check cached nm function table
         func_syms = getattr(self, "_cached_nm_funcs", None)
@@ -1240,7 +1274,17 @@ class DwarfIndexer:
                 assert proc.stdout is not None
                 in_dir = False
                 in_file = False
+                _lt_timeout_s = float(os.environ.get("DYNAMICSTATE_DWARF_LINE_TIMEOUT_S", "8.0"))
+                _lt_deadline = time.monotonic() + max(1.0, _lt_timeout_s)
+                _lt_lines = 0
                 for raw_line in proc.stdout:
+                    _lt_lines += 1
+                    if (_lt_lines & 2047) == 0 and time.monotonic() > _lt_deadline:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        break
                     line = raw_line.rstrip("\r\n")
                     m_off = re.match(r"^\s*Offset:\s+(0x[0-9a-fA-F]+|\d+)\s*$", line)
                     if m_off:

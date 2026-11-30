@@ -562,16 +562,22 @@ def _build_program(path: str, image_mtime: float, deadline: float) -> _Program:
         src = _resolve(sp.decl_file)
         if src:
             by_file.setdefault(src, []).append(sp)
+    import bisect as _bisect
     for src, sps in by_file.items():
+        if time.monotonic() > deadline:
+            prog.status = STATUS_TIME_LIMIT
+            break
         sps.sort(key=lambda x: int(x.decl_line))
-        code = code_lines.get(os.path.basename(src), set())
+        code_sorted = sorted(code_lines.get(os.path.basename(src), set()))
         nlines = len(prog.source.get(src) or [])
         for k, sp in enumerate(sps):
             lo = int(sp.decl_line)
             hi = (int(sps[k + 1].decl_line) - 1) if k + 1 < len(sps) else nlines
-            lines = sorted(ln for ln in code if lo <= ln <= hi)
-            if not lines:
+            i_lo = _bisect.bisect_left(code_sorted, lo)
+            i_hi = _bisect.bisect_right(code_sorted, hi)
+            if i_lo >= i_hi:
                 continue
+            lines = code_sorted[i_lo:i_hi]
             f = _Func(name=sp.name, path=src, file=os.path.basename(src), decl_line=lo, lines=lines, first=lo,
                       last=lines[-1])
             for v in sp.variables or []:
@@ -1432,6 +1438,8 @@ def _lock_calls(code: str, unlock: bool, wrappers: Dict[str, int]) -> List[Tuple
     """(position, lock expression, scoped) of every lock (or unlock) call on a line: pthread / C11 calls,
     RAII guards (lock_guard / unique_lock / scoped_lock: scoped=True, released at the end of their scope), member
     calls ``m.lock()`` and calls of the program's own wrapper functions that lock their parameter."""
+    if not wrappers and "lock" not in code.lower():
+        return []
     out: List[Tuple[int, str, bool]] = []
     for m in (_UNLOCK_CALL_RE if unlock else _LOCK_CALL_RE).finditer(code):
         args = _call_args(code, m.end() - 1)

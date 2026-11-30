@@ -2515,14 +2515,36 @@ class AdaptiveInvestigationSession:
             self._save_to_disk()
             return self.conclusion
 
-        # 2. Expand budget tracker limits for live continuation
+        # 2. Expand budget tracker limits for live continuation (use live elapsed_ms, reset transient failure counters)
+        self._consecutive_remote_failures = 0
         if self.budget_tracker is not None:
             lim = self.budget_tracker.limits
-            lim.max_wall_clock_ms = max(float(lim.max_wall_clock_ms), float(getattr(self.budget_tracker.metrics, "wall_clock_elapsed_ms", 0.0) or 0.0) + float(additional_wall_clock_s) * 1000.0)
-            lim.max_bytes_read = max(int(lim.max_bytes_read), int(self.budget_tracker.metrics.bytes_read) + int(additional_bytes))
-            lim.max_samples = max(int(lim.max_samples), int(self.budget_tracker.metrics.samples_collected) + int(additional_samples))
-            self.budget_tracker.metrics.is_budget_exhausted = False
-            self.budget_tracker.metrics.exhaustion_reason = None
+            met = self.budget_tracker.metrics
+            cur_elapsed_ms = max(
+                float(self.budget_tracker.elapsed_ms),
+                float(getattr(met, "wall_clock_elapsed_ms", 0.0) or 0.0),
+            )
+            lim.max_wall_clock_ms = max(
+                float(lim.max_wall_clock_ms),
+                cur_elapsed_ms + float(additional_wall_clock_s) * 1000.0,
+            )
+            lim.max_bytes_read = max(int(lim.max_bytes_read), int(met.bytes_read) + int(additional_bytes))
+            lim.max_samples = max(int(lim.max_samples), int(met.samples_collected) + int(additional_samples))
+            lim.max_total_read_failures = max(
+                int(lim.max_total_read_failures),
+                int(getattr(met, "total_read_failures", 0) or 0) + 10,
+            )
+            if lim.max_target_cpu_ms is not None:
+                cur_cpu_ms = float(getattr(met, "target_cpu_ms", 0.0) or 0.0)
+                lim.max_target_cpu_ms = max(
+                    float(lim.max_target_cpu_ms),
+                    cur_cpu_ms + float(additional_wall_clock_s) * 250.0,
+                )
+            met.consecutive_read_failures = 0
+            met.is_budget_exhausted = False
+            met.exhaustion_reason = None
+            if hasattr(met, "exhausted_dimension"):
+                met.exhausted_dimension = None
 
         if self.plan:
             already_exec = {c.recipe_id for c in self.checks if c.status not in (CheckStatus.NOT_EXECUTED, CheckStatus.SKIPPED)}
