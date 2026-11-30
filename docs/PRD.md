@@ -73,6 +73,9 @@ DynamicState는 임베디드 Linux 환경의 실제 C/C++ 제품 프로세스를
 
 > **2026-11-30 Phase 1.3-C 상태 업데이트 (기준 `ddf7e73` + Phase 1.3-C 클로저):** **Implemented & Locally tested**: 102K LOC 대형 프로세스 최적화(총 32 MiB LRU 스레드 안전 소스 캐시, DWARF 구간 조회 차분 검증, 엄격한 증거 추적성/Resume 분리 회귀 테스트 135 passed, 0 failed, 2 skipped; 5회 반복 벤치마크 `D` median 4.473s/p95 4.669s `HEALTHY`, `e1ccc1e` 대비 `ddf7e73` 동일 바이너리 4.81x 단축). **CI verified / Real embedded verified / Blocked**: GitHub Actions(`test.yml`, `embedded-matrix.yml`, `gdb92.yml`), 실제 제품 C/C++ 바이너리(`docs/REAL_PROJECT_VALIDATION_PROCEDURE.md`), 실 SSH 임베디드 보드, `aarch64` 크로스 빌드, GDB 9.2는 샌드박스 제약으로 **BLOCKED / 미실행** 상태입니다.
 
+
+> **2026-11-30 Phase 1.3-C2 상태 업데이트 (기준 `df5c3a4` + Phase 1.3-C2 클로저):** **구현·로컬 테스트 완료**: 엄격 증거 권한·부모 체인 검증(`validate_finding_evidence_authority`), 원격 배치 읽기 실패/절단 격리, 격리 서브프로세스 독립 RSS 측정 및 5회 반복 동일 바이너리 비교(`e1ccc1e`→`df5c3a4`: `D` 23.739s `INCONCLUSIVE`→5.243s `HEALTHY`, `F` 18.753s→5.015s 3.74x), 로컬 회귀 **145 passed, 0 failed, 2 skipped, 80 subtests passed**. **외부 검증 BLOCKED**: GitHub Actions CI(`test.yml`, `embedded-matrix.yml`, `gdb92.yml`), 실제 SSH 임베디드 보드, `aarch64`, GDB 9.2 및 실제 100K+ LOC 제품 바이너리 검증은 샌드박스 미보유로 **BLOCKED** 유지(**CONDITIONAL GO**).
+
 ### 2.1 이미 구현된 것으로 확인된 영역
 
 아래 항목은 PR #1의 변경 내용 및 관련 테스트·문서에서 확인된 구현이다.

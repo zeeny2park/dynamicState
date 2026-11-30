@@ -24,6 +24,7 @@ import time
 import unittest
 
 from benchmarks.large_process_profile import _compile_cpp, _generate_cpp_program
+from extractor.evidence_ledger import validate_finding_evidence_authority
 from extractor.expert_diagnostic_engine import ExpertDiagnosticEngine, diagnose
 from extractor.incident_report import result_from_session
 from extractor.observation_budget import ObservationBudgetLimits
@@ -148,6 +149,8 @@ class TestPhase13LargeProcessPerfAndVerdict(unittest.TestCase):
                         verified_links += 1
 
             self.assertGreater(verified_links, 0, "At least one finding evidence_id must resolve to an admitted EvidenceLedger record")
+            auth_ok, auth_viols, _ = validate_finding_evidence_authority(d["findings"], sess.collected_evidence, sess.ledger)
+            self.assertTrue(auth_ok, f"Strict evidence authority violations: {auth_viols}")
         finally:
             proc.terminate()
             proc.wait(timeout=3)

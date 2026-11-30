@@ -592,13 +592,53 @@ def inspect_thread_callstacks_and_locks(
         if len(batch_reqs) > 1:
             try:
                 batch_res = target_adapter.read_memory_batch(pid, batch_reqs)
-                if len(batch_res) == len(batch_reqs):
+                if not isinstance(batch_res, (list, tuple)) or len(batch_res) != len(batch_reqs):
+                    got_len = len(batch_res) if isinstance(batch_res, (list, tuple)) else type(batch_res).__name__
+                    limitations.append(
+                        f"Batched memory prefetch returned mismatched result count (got {got_len}, expected {len(batch_reqs)}); "
+                        "falling back to individual reads."
+                    )
+                else:
+                    partial_or_invalid_cnt = 0
                     for rk, rv in zip(batch_reqs, batch_res):
-                        prefetched_locks[rk] = rv
+                        req_addr, req_sz = rk
+                        sanitized: Tuple[Optional[bytes], str, Optional[str]]
+                        if not isinstance(rv, (tuple, list)) or len(rv) < 2:
+                            sanitized = (None, "INVALID_BATCH_RESULT", "Malformed batch memory result entry")
+                            partial_or_invalid_cnt += 1
+                        else:
+                            r_data = rv[0]
+                            r_st = str(rv[1] or "UNAVAILABLE")
+                            r_err = str(rv[2]) if len(rv) >= 3 and rv[2] is not None else None
+                            if r_st == "OBSERVED":
+                                if not isinstance(r_data, (bytes, bytearray)):
+                                    sanitized = (None, "INVALID_BATCH_DATA", f"Batch read at 0x{req_addr:x} returned non-bytes payload")
+                                    partial_or_invalid_cnt += 1
+                                elif len(r_data) < req_sz:
+                                    sanitized = (None, "TRUNCATED", f"Batch read at 0x{req_addr:x} truncated: {len(r_data)}/{req_sz} bytes")
+                                    partial_or_invalid_cnt += 1
+                                elif len(r_data) > req_sz:
+                                    sanitized = (None, "INVALID_BATCH_DATA", f"Batch read at 0x{req_addr:x} length mismatch: {len(r_data)} > {req_sz} bytes")
+                                    partial_or_invalid_cnt += 1
+                                else:
+                                    sanitized = (bytes(r_data), "OBSERVED", None)
+                            else:
+                                # Never treat PARTIAL / UNAVAILABLE / READ_ERROR as valid observed memory
+                                sanitized = (None, r_st, r_err or f"Batch memory read failed ({r_st}) at 0x{req_addr:x}")
+                                partial_or_invalid_cnt += 1
+                        prefetched_locks[rk] = sanitized
                         if uw_pages is not None:
-                            uw_pages[rk] = rv
-            except Exception:
-                pass
+                            uw_pages[rk] = sanitized
+                    if partial_or_invalid_cnt > 0:
+                        limitations.append(
+                            f"Batched memory prefetch had {partial_or_invalid_cnt}/{len(batch_reqs)} unavailable, "
+                            "partial, or invalid slice(s); affected regions marked unavailable while remaining reads preserved."
+                        )
+            except Exception as batch_exc:
+                limitations.append(
+                    f"Batched memory prefetch failed ({type(batch_exc).__name__}: {batch_exc}); "
+                    "falling back to individual reads."
+                )
 
     not_interpreted: List[str] = []
     for l_name, l_addr, l_size, l_toff, l_idx in candidate_locks:
@@ -986,8 +1026,8 @@ def inspect_thread_callstacks_and_locks(
             visited_tids.add(curr)
             curr = nxt_tid
 
-    if lock_read_errors and (not locks_report or len(lock_read_errors) == len(candidate_locks)):
-        limitations.extend(lock_read_errors)
+    if lock_read_errors:
+        limitations.extend(lock_read_errors[:16])
     if stack_read_errors:
         limitations.extend(stack_read_errors)
     is_inconclusive = bool(

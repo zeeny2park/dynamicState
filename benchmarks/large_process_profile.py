@@ -415,6 +415,105 @@ def _profile_one_scenario(
             proc.kill()
 
 
+def _collect_host_metadata() -> Dict[str, Any]:
+    import platform
+    compiler_ver = ""
+    try:
+        compiler_ver = subprocess.check_output(["g++", "--version"], text=True, stderr=subprocess.STDOUT).splitlines()[0].strip()
+    except Exception:
+        compiler_ver = "unknown"
+    cpu_model = platform.processor() or ""
+    if not cpu_model and os.path.isfile("/proc/cpuinfo"):
+        try:
+            for line in open("/proc/cpuinfo", "r", encoding="utf-8"):
+                if line.lower().startswith("model name"):
+                    cpu_model = line.split(":", 1)[1].strip()
+                    break
+        except Exception:
+            pass
+    return {
+        "os": platform.platform(),
+        "python_version": platform.python_version(),
+        "cpu_model": cpu_model or "unknown",
+        "cpu_count": os.cpu_count() or 1,
+        "compiler": "g++",
+        "compiler_version": compiler_ver,
+    }
+
+
+def _binary_fingerprint(bin_path: str) -> Dict[str, Any]:
+    import hashlib
+    h = hashlib.sha256()
+    with open(bin_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    build_id = None
+    try:
+        from extractor.target_adapter import inspect_elf
+        build_id = getattr(inspect_elf(bin_path), "build_id", None)
+    except Exception:
+        pass
+    return {"sha256": h.hexdigest(), "build_id": build_id}
+
+
+def _profile_one_scenario_isolated(
+    label: str,
+    bin_path: str,
+    mode: str,
+    n_threads: int,
+    symptom: Optional[str],
+    corpus_dir: str,
+    time_limit_s: float = 20.0,
+    inject_intermittent_failure: bool = False,
+    test_resume: bool = False,
+    import_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run one scenario repetition in a fresh isolated Python subprocess so peak RSS
+    is measured independently per run without inheriting earlier scenarios' high-water mark."""
+    import resource
+    spec_fd, spec_path = tempfile.mkstemp(prefix="ds_bench_spec_", suffix=".json")
+    out_fd, out_path = tempfile.mkstemp(prefix="ds_bench_out_", suffix=".json")
+    os.close(spec_fd)
+    os.close(out_fd)
+    try:
+        spec = {
+            "label": label,
+            "bin_path": bin_path,
+            "mode": mode,
+            "n_threads": n_threads,
+            "symptom": symptom,
+            "corpus_dir": corpus_dir,
+            "time_limit_s": time_limit_s,
+            "inject_intermittent_failure": inject_intermittent_failure,
+            "test_resume": test_resume,
+            "out_path": out_path,
+        }
+        with open(spec_path, "w", encoding="utf-8") as f:
+            json.dump(spec, f)
+        env = dict(os.environ)
+        eff_root = os.path.abspath(import_root or BENCH_IMPORT_ROOT)
+        env["DYNAMICSTATE_BENCH_ROOT"] = eff_root
+        env["PYTHONPATH"] = eff_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--run-one-spec", spec_path],
+            cwd=eff_root,
+            env=env,
+            check=True,
+        )
+        row = json.load(open(out_path, "r", encoding="utf-8"))
+        row["diagnostic_peak_rss_kb"] = int(row.get("peak_host_rss_kb") or 0)
+        row["harness_rss_kb"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        row["rss_unit"] = "KiB"
+        row["isolated_subprocess"] = True
+        return row
+    finally:
+        for p in (spec_path, out_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 def _run_suite_against_bins(
     bins: Dict[str, Dict[str, Any]],
     tmp_dir: str,
@@ -422,6 +521,8 @@ def _run_suite_against_bins(
     repeats: int,
     time_limit_s: float,
     scenario_filter: Optional[List[str]] = None,
+    isolated: bool = True,
+    import_root: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     scenarios = [
         ("A_small_healthy", bins["small"]["bin_path"], "healthy", 2, None, False, False),
@@ -442,31 +543,58 @@ def _run_suite_against_bins(
         runs: List[Dict[str, Any]] = []
         for r_i in range(max(1, repeats)):
             cdir = os.path.join(tmp_dir, f"corpus_{idx}_{label}_r{r_i}")
-            row = _profile_one_scenario(
-                label, bp, mode, nt, sym, cdir,
-                time_limit_s=time_limit_s,
-                inject_intermittent_failure=flaky,
-                test_resume=do_resume,
-            )
+            if isolated:
+                row = _profile_one_scenario_isolated(
+                    label, bp, mode, nt, sym, cdir,
+                    time_limit_s=time_limit_s,
+                    inject_intermittent_failure=flaky,
+                    test_resume=do_resume,
+                    import_root=import_root,
+                )
+            else:
+                row = _profile_one_scenario(
+                    label, bp, mode, nt, sym, cdir,
+                    time_limit_s=time_limit_s,
+                    inject_intermittent_failure=flaky,
+                    test_resume=do_resume,
+                )
+                row["diagnostic_peak_rss_kb"] = int(row.get("peak_host_rss_kb") or 0)
+                row["harness_rss_kb"] = row["diagnostic_peak_rss_kb"]
+                row["rss_unit"] = "KiB"
+                row["isolated_subprocess"] = False
             runs.append(row)
         wall_stats = _summarize_timings([r["wall_s"] for r in runs])
         cpu_stats = _summarize_timings([r["cpu_s"] for r in runs])
+        rss_vals = sorted(float(r["diagnostic_peak_rss_kb"]) for r in runs)
+        rss_stats = {
+            "unit": "KiB",
+            "min_kb": int(rss_vals[0]) if rss_vals else 0,
+            "median_kb": int(round(_percentile(rss_vals, 50.0))),
+            "p95_kb": int(round(_percentile(rss_vals, 95.0))),
+            "max_kb": int(rss_vals[-1]) if rss_vals else 0,
+        }
         verdicts = [r["verdict"] for r in runs]
+        stop_reasons = [r.get("stop_reason") for r in runs]
         last = runs[-1]
         summary_row = {
             **last,
             "repeats": len(runs),
             "wall_stats": wall_stats,
             "cpu_stats": cpu_stats,
+            "rss_stats": rss_stats,
+            "diagnostic_peak_rss_kb": rss_stats["max_kb"],
+            "peak_host_rss_kb": rss_stats["max_kb"],
             "verdicts": verdicts,
-            "peak_host_rss_kb": max(r["peak_host_rss_kb"] for r in runs),
+            "stop_reasons": stop_reasons,
+            "per_run_rss_kb": [int(r["diagnostic_peak_rss_kb"]) for r in runs],
         }
         aggregated.append(summary_row)
         print(
-            f"[bench] {label} (n={len(runs)}): "
+            f"[bench] {label} (n={len(runs)}, isolated={isolated}): "
             f"median={wall_stats['median_s']}s p95={wall_stats['p95_s']}s "
             f"min={wall_stats['min_s']}s max={wall_stats['max_s']}s "
-            f"rss={summary_row['peak_host_rss_kb']}KiB "
+            f"diag_rss_med={rss_stats['median_kb']}KiB (max={rss_stats['max_kb']}KiB) "
+            f"harness_rss={last.get('harness_rss_kb', 0)}KiB "
             f"verdict={last['verdict']} checks={last['checks_run']}/{last['planned_steps']} "
             f"cache_hits={last['source_cache_stats'].get('hits', 0)}/{last['source_cache_stats'].get('misses', 0)} "
             f"dwarf_lookups={last['dwarf_lookup_stats'].get('code_lookups', 0)}",
@@ -483,39 +611,57 @@ def _compare_two_revisions(
     time_limit_s: float,
     scenario_filter: Optional[List[str]],
     out_path: Optional[str],
+    artifacts_dir: Optional[str] = None,
 ) -> None:
-    """Run the exact same compiled binaries against two Git revisions via isolated worktrees."""
-    import platform
+    """Run byte-identical compiled binaries against two Git revisions via isolated worktrees
+    with strict SHA resolution, Build ID recording, scenario-set parity, and timeout-safe reporting."""
+    sha_a = subprocess.check_output(["git", "rev-parse", "--verify", f"{rev_a}^{{commit}}"], cwd=REPO_ROOT, text=True).strip()
+    sha_b = subprocess.check_output(["git", "rev-parse", "--verify", f"{rev_b}^{{commit}}"], cwd=REPO_ROOT, text=True).strip()
+
     tmp_dir = tempfile.mkdtemp(prefix="ds_phase13_cmp_")
     wt_a = os.path.join(tmp_dir, "wt_a")
     wt_b = os.path.join(tmp_dir, "wt_b")
     bins_dir = os.path.join(tmp_dir, "shared_bins")
     os.makedirs(bins_dir, exist_ok=True)
+    keep_dir = artifacts_dir or (
+        os.path.join(os.path.dirname(os.path.abspath(out_path)), os.path.splitext(os.path.basename(out_path))[0] + "_artifacts")
+        if out_path
+        else None
+    )
+    if keep_dir:
+        os.makedirs(keep_dir, exist_ok=True)
+
     try:
-        # Build shared binaries ONCE so both revisions inspect byte-identical targets
         bins_meta: Dict[str, Dict[str, Any]] = {}
         for key, loc in (("small", 120), ("medium", 15000), ("large", 102000)):
             src = _generate_cpp_program(bins_dir, f"target_{key}", loc)
             bin_p = os.path.join(bins_dir, f"target_{key}")
             meta = _compile_cpp(src, bin_p)
+            meta.update(_binary_fingerprint(bin_p))
             meta["bin_path"] = bin_p
             bins_meta[key] = meta
-            print(f"[shared-build] {key}: {meta['loc']} LOC, {meta['binary_bytes'] / (1024*1024):.1f} MiB", flush=True)
+            print(
+                f"[shared-build] {key}: {meta['loc']} LOC, {meta['binary_bytes'] / (1024*1024):.1f} MiB, "
+                f"build_id={meta.get('build_id')}",
+                flush=True,
+            )
 
         bins_json = os.path.join(tmp_dir, "shared_bins.json")
         with open(bins_json, "w", encoding="utf-8") as f:
-            json.dump(bins_meta, f)
+            json.dump(bins_meta, f, indent=2)
 
         results_by_rev: Dict[str, Any] = {}
-        for tag, rev, wt in (("baseline", rev_a, wt_a), ("candidate", rev_b, wt_b)):
-            subprocess.run(["git", "worktree", "add", "--detach", wt, rev], cwd=REPO_ROOT, check=True, capture_output=True)
-            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, text=True).strip()
-            res_json = os.path.join(tmp_dir, f"res_{tag}.json")
+        for tag, rev, sha, wt in (("baseline", rev_a, sha_a, wt_a), ("candidate", rev_b, sha_b, wt_b)):
+            subprocess.run(["git", "worktree", "add", "--detach", wt, sha], cwd=REPO_ROOT, check=True, capture_output=True)
+            actual_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, text=True).strip()
+            if actual_sha != sha:
+                raise RuntimeError(f"Worktree SHA mismatch for {tag}: expected {sha}, got {actual_sha}")
+            res_json = os.path.join(keep_dir or tmp_dir, f"res_{tag}_{sha[:10]}.json")
             env = {
                 **os.environ,
                 "PYTHONPATH": wt,
                 "DYNAMICSTATE_BENCH_ROOT": wt,
-                "DYNAMICSTATE_DWARF_CACHE_DIR": os.path.join(tmp_dir, f"dwarf_cache_{tag}"),
+                "DYNAMICSTATE_DWARF_CACHE_DIR": os.path.join(tmp_dir, f"dwarf_cache_{tag}_{sha[:10]}"),
             }
             cmd = [
                 sys.executable,
@@ -527,48 +673,80 @@ def _compare_two_revisions(
             ]
             if scenario_filter:
                 cmd.extend(["--scenarios", *scenario_filter])
-            print(f"\n=== Running {tag} ({rev} -> {sha[:10]}) ===", flush=True)
+            print(f"\n=== Running {tag} ({rev} -> {sha}) ===", flush=True)
             subprocess.run(cmd, cwd=wt, env=env, check=True)
-            results_by_rev[tag] = {"rev": rev, "sha": sha, "data": json.load(open(res_json, "r", encoding="utf-8"))}
+            results_by_rev[tag] = {"rev": rev, "sha": sha, "artifact_path": res_json, "data": json.load(open(res_json, "r", encoding="utf-8"))}
+
+        base_map = {s["scenario"]: s for s in results_by_rev["baseline"]["data"]["scenarios"]}
+        cand_map = {s["scenario"]: s for s in results_by_rev["candidate"]["data"]["scenarios"]}
+        missing_in_cand = sorted(set(base_map.keys()) - set(cand_map.keys()))
+        missing_in_base = sorted(set(cand_map.keys()) - set(base_map.keys()))
+        if missing_in_cand or missing_in_base:
+            raise RuntimeError(
+                f"Revision comparison scenario mismatch: missing_in_candidate={missing_in_cand}, "
+                f"missing_in_baseline={missing_in_base}"
+            )
 
         comparison = {
             "environment": {
-                "platform": platform.platform(),
-                "python": platform.python_version(),
-                "cpu_count": os.cpu_count(),
+                **_collect_host_metadata(),
                 "repeats": repeats,
                 "time_limit_s": time_limit_s,
+                "baseline_sha": sha_a,
+                "candidate_sha": sha_b,
                 "shared_binaries": {k: {kk: vv for kk, vv in v.items() if kk != "bin_path"} for k, v in bins_meta.items()},
+                "artifacts_dir": keep_dir,
             },
             "baseline": results_by_rev["baseline"],
             "candidate": results_by_rev["candidate"],
+            "missing_scenarios": {"missing_in_candidate": missing_in_cand, "missing_in_baseline": missing_in_base},
             "deltas": [],
         }
-        base_map = {s["scenario"]: s for s in results_by_rev["baseline"]["data"]["scenarios"]}
-        cand_map = {s["scenario"]: s for s in results_by_rev["candidate"]["data"]["scenarios"]}
-        for sc in base_map:
-            if sc in cand_map:
-                b_med = base_map[sc]["wall_stats"]["median_s"]
-                c_med = cand_map[sc]["wall_stats"]["median_s"]
-                speedup = round(b_med / c_med, 2) if c_med > 0 else 0.0
-                comparison["deltas"].append({
-                    "scenario": sc,
-                    "baseline_median_s": b_med,
-                    "candidate_median_s": c_med,
-                    "baseline_p95_s": base_map[sc]["wall_stats"]["p95_s"],
-                    "candidate_p95_s": cand_map[sc]["wall_stats"]["p95_s"],
-                    "speedup_x": speedup,
-                    "baseline_verdict": base_map[sc]["verdict"],
-                    "candidate_verdict": cand_map[sc]["verdict"],
-                })
+
+        for sc in sorted(base_map.keys()):
+            b_row = base_map[sc]
+            c_row = cand_map[sc]
+            b_med = b_row["wall_stats"]["median_s"]
+            c_med = c_row["wall_stats"]["median_s"]
+            b_timed_out = any(sr == "BUDGET_EXHAUSTED" for sr in (b_row.get("stop_reasons") or [b_row.get("stop_reason")]))
+            c_timed_out = any(sr == "BUDGET_EXHAUSTED" for sr in (c_row.get("stop_reasons") or [c_row.get("stop_reason")]))
+            b_failed = bool(b_row.get("failed_checks", 0)) or b_row.get("verdict") == "ABORTED"
+            c_failed = bool(c_row.get("failed_checks", 0)) or c_row.get("verdict") == "ABORTED"
+            # Never silently report speedup when candidate timed out or failed; annotate baseline timeout explicitly
+            if c_timed_out or c_failed:
+                speedup = None
+                note = "candidate_failed_or_timed_out"
+            elif b_timed_out or b_failed:
+                speedup = None
+                note = "baseline_timed_out_or_failed_candidate_completed"
+            else:
+                speedup = round(b_med / c_med, 2) if c_med > 0 else None
+                note = "both_completed"
+            comparison["deltas"].append({
+                "scenario": sc,
+                "baseline_median_s": b_med,
+                "candidate_median_s": c_med,
+                "baseline_p95_s": b_row["wall_stats"]["p95_s"],
+                "candidate_p95_s": c_row["wall_stats"]["p95_s"],
+                "baseline_diag_rss_med_kb": (b_row.get("rss_stats") or {}).get("median_kb"),
+                "candidate_diag_rss_med_kb": (c_row.get("rss_stats") or {}).get("median_kb"),
+                "speedup_x": speedup,
+                "comparison_note": note,
+                "baseline_verdict": b_row["verdict"],
+                "candidate_verdict": c_row["verdict"],
+                "verdict_consistent": b_row["verdict"] == c_row["verdict"],
+            })
+
         if out_path:
             with open(out_path, "w", encoding="utf-8") as f:
                 json.dump(comparison, f, indent=2)
         print("\n=== Revision Comparison Summary ===")
         for drow in comparison["deltas"]:
+            sp_txt = f"{drow['speedup_x']}x" if drow["speedup_x"] is not None else drow["comparison_note"]
             print(
                 f"  {drow['scenario']}: {drow['baseline_median_s']}s ({drow['baseline_verdict']}) -> "
-                f"{drow['candidate_median_s']}s ({drow['candidate_verdict']}) [{drow['speedup_x']}x]",
+                f"{drow['candidate_median_s']}s ({drow['candidate_verdict']}) [{sp_txt}] "
+                f"rss={drow['baseline_diag_rss_med_kb']}KiB->{drow['candidate_diag_rss_med_kb']}KiB",
                 flush=True,
             )
     finally:
@@ -580,13 +758,33 @@ def _compare_two_revisions(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=str, default=None, help="Optional JSON output path")
+    parser.add_argument("--artifacts-dir", type=str, default=None, help="Directory to retain per-revision benchmark artifacts")
     parser.add_argument("--time-limit", type=float, default=20.0)
     parser.add_argument("--repeats", type=int, default=5, help="Repeated runs per scenario (default: 5)")
     parser.add_argument("--scenarios", nargs="*", default=None, help="Optional subset of scenario names/letters (e.g. D F)")
     parser.add_argument("--bins-json", type=str, default=None, help="Reuse prebuilt binaries from JSON manifest")
+    parser.add_argument("--in-process", action="store_true", default=False, help="Disable isolated per-run subprocess RSS measurement")
+    parser.add_argument("--run-one-spec", type=str, default=None, help="Internal worker flag: execute one scenario spec JSON")
     parser.add_argument("--compare-revisions", nargs=2, metavar=("REV_A", "REV_B"), default=None,
                         help="Compare two Git revisions against identical compiled binaries")
     args = parser.parse_args()
+
+    if args.run_one_spec:
+        spec = json.load(open(args.run_one_spec, "r", encoding="utf-8"))
+        row = _profile_one_scenario(
+            spec["label"],
+            spec["bin_path"],
+            spec["mode"],
+            int(spec["n_threads"]),
+            spec.get("symptom"),
+            spec["corpus_dir"],
+            time_limit_s=float(spec.get("time_limit_s", 20.0)),
+            inject_intermittent_failure=bool(spec.get("inject_intermittent_failure", False)),
+            test_resume=bool(spec.get("test_resume", False)),
+        )
+        with open(spec["out_path"], "w", encoding="utf-8") as f:
+            json.dump(row, f)
+        return
 
     if args.compare_revisions:
         _compare_two_revisions(
@@ -596,6 +794,7 @@ def main() -> None:
             time_limit_s=args.time_limit,
             scenario_filter=args.scenarios,
             out_path=args.out,
+            artifacts_dir=args.artifacts_dir,
         )
         return
 
@@ -609,20 +808,28 @@ def main() -> None:
                 src = _generate_cpp_program(tmp_dir, f"target_{key}", loc)
                 bin_p = os.path.join(tmp_dir, f"target_{key}")
                 meta = _compile_cpp(src, bin_p)
+                meta.update(_binary_fingerprint(bin_p))
                 meta["bin_path"] = bin_p
                 bins[key] = meta
-                print(f"[build] {key}: {meta['loc']} LOC, {meta['binary_bytes'] / (1024*1024):.1f} MiB, compiled in {meta['compile_s']}s", flush=True)
+                print(
+                    f"[build] {key}: {meta['loc']} LOC, {meta['binary_bytes'] / (1024*1024):.1f} MiB, "
+                    f"build_id={meta.get('build_id')}, compiled in {meta['compile_s']}s",
+                    flush=True,
+                )
 
         results = _run_suite_against_bins(
             bins, tmp_dir,
             repeats=args.repeats,
             time_limit_s=args.time_limit,
             scenario_filter=args.scenarios,
+            isolated=not args.in_process,
         )
         payload = {
-            "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip(),
+            "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=BENCH_IMPORT_ROOT, text=True).strip(),
+            "environment": _collect_host_metadata(),
             "repeats": args.repeats,
             "time_limit_s": args.time_limit,
+            "isolated_rss": not args.in_process,
             "binaries": {k: {kk: vv for kk, vv in v.items() if kk != "bin_path"} for k, v in bins.items()},
             "scenarios": results,
         }

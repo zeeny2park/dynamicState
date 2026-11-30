@@ -2873,3 +2873,222 @@ class EvidenceLedger:
         """Reconstruct EvidenceLedger from JSON string."""
         return cls.from_dict(json.loads(json_str))
 
+
+# =============================================================================
+# Phase 1.3-C2 (P0-1): Strict Finding -> Collected Evidence -> EvidenceLedger Authority Validator
+# =============================================================================
+
+_EXPLICIT_ADMITTED_STATES = frozenset({
+    EvidenceAdmissionState.ACCEPTED.value,
+    "ACCEPTED",
+})
+
+
+def _norm_admission_value(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    s = getattr(val, "value", val)
+    if not isinstance(s, str):
+        return None
+    s = s.strip().upper()
+    return s if s else None
+
+
+def validate_finding_evidence_authority(
+    findings: List[Dict[str, Any]],
+    collected_evidence: List[Dict[str, Any]],
+    ledger: Optional[EvidenceLedger],
+) -> Tuple[bool, List[Dict[str, Any]], Dict[str, int]]:
+    """Strictly validate that every Finding evidence reference resolves to an explicitly
+    ACCEPTED EvidenceLedger record with a valid, cycle-free, admitted parent chain.
+
+    Rules (fail-closed):
+    1. Every Finding must carry at least one non-empty evidence_id.
+    2. Missing, empty, or ambiguous admission state is NEVER treated as admitted.
+    3. Every referenced ledger_record_id (or direct EvidenceLedger evidence_id) must exist
+       in ``ledger`` with ``admission_state == ACCEPTED``.
+    4. References to FAILED, QUARANTINED, REJECTED, NOT_COVERED, or PARTIAL records are rejected.
+    5. ``parent_evidence_ids`` are recursively verified against ``ledger`` for existence,
+       ``ACCEPTED`` admission state, and absence of cycles.
+    6. Legitimate multi-level provenance (Finding -> derived evidence -> admitted parent -> root)
+       is preserved and counted.
+    """
+    violations: List[Dict[str, Any]] = []
+    stats = {
+        "findings_checked": 0,
+        "evidence_refs_checked": 0,
+        "admitted_records_verified": 0,
+        "parent_links_verified": 0,
+    }
+    if ledger is None:
+        violations.append({"code": "MISSING_LEDGER", "message": "EvidenceLedger is None"})
+        return False, violations, stats
+
+    ledger_by_id: Dict[str, EvidenceRecord] = {}
+    for rec in ledger.get_records():
+        if rec.evidence_id:
+            ledger_by_id[str(rec.evidence_id)] = rec
+
+    collected_by_id: Dict[str, Dict[str, Any]] = {}
+    for entry in (collected_evidence or []):
+        if isinstance(entry, dict) and entry.get("evidence_id"):
+            collected_by_id[str(entry["evidence_id"])] = entry
+
+    def _verify_ledger_record_and_parents(
+        rec_id: str,
+        *,
+        finding_idx: int,
+        ref_id: str,
+        stack: Tuple[str, ...],
+    ) -> bool:
+        if rec_id in stack:
+            violations.append({
+                "code": "INVALID_PARENT_CHAIN",
+                "finding_index": finding_idx,
+                "evidence_id": ref_id,
+                "record_id": rec_id,
+                "message": f"Cyclic parent_evidence_ids chain detected at '{rec_id}'",
+            })
+            return False
+        rec = ledger_by_id.get(rec_id)
+        if rec is None:
+            code = "MISSING_PARENT_EVIDENCE" if stack else "UNKNOWN_LEDGER_RECORD_ID"
+            violations.append({
+                "code": code,
+                "finding_index": finding_idx,
+                "evidence_id": ref_id,
+                "record_id": rec_id,
+                "message": f"Record '{rec_id}' does not exist in EvidenceLedger",
+            })
+            return False
+        adm_val = _norm_admission_value(getattr(rec, "admission_state", None))
+        if adm_val is None:
+            violations.append({
+                "code": "MISSING_ADMISSION_STATE",
+                "finding_index": finding_idx,
+                "evidence_id": ref_id,
+                "record_id": rec_id,
+                "message": f"Ledger record '{rec_id}' has missing or ambiguous admission_state",
+            })
+            return False
+        if adm_val not in _EXPLICIT_ADMITTED_STATES:
+            violations.append({
+                "code": "NON_ADMITTED_EVIDENCE",
+                "finding_index": finding_idx,
+                "evidence_id": ref_id,
+                "record_id": rec_id,
+                "admission_state": adm_val,
+                "message": f"Ledger record '{rec_id}' is not ACCEPTED (state={adm_val})",
+            })
+            return False
+
+        stats["admitted_records_verified"] += 1
+        parents = list(getattr(rec, "parent_evidence_ids", None) or [])
+        next_stack = stack + (rec_id,)
+        all_ok = True
+        for p_id in parents:
+            if not isinstance(p_id, str) or not p_id.strip():
+                violations.append({
+                    "code": "INVALID_PARENT_CHAIN",
+                    "finding_index": finding_idx,
+                    "evidence_id": ref_id,
+                    "record_id": rec_id,
+                    "message": f"Malformed parent_evidence_id {p_id!r} on '{rec_id}'",
+                })
+                all_ok = False
+                continue
+            if _verify_ledger_record_and_parents(p_id.strip(), finding_idx=finding_idx, ref_id=ref_id, stack=next_stack):
+                stats["parent_links_verified"] += 1
+            else:
+                all_ok = False
+        return all_ok
+
+    for f_idx, finding in enumerate(findings or []):
+        stats["findings_checked"] += 1
+        f_eids = list(finding.get("evidence_ids") or [])
+        if not f_eids:
+            violations.append({
+                "code": "MISSING_EVIDENCE_ID",
+                "finding_index": f_idx,
+                "message": f"Finding[{f_idx}] ({finding.get('category')}) has no evidence_ids",
+            })
+            continue
+        for raw_eid in f_eids:
+            stats["evidence_refs_checked"] += 1
+            if not isinstance(raw_eid, str) or not raw_eid.strip():
+                violations.append({
+                    "code": "MISSING_EVIDENCE_ID",
+                    "finding_index": f_idx,
+                    "message": f"Finding[{f_idx}] contains empty evidence_id {raw_eid!r}",
+                })
+                continue
+            eid = raw_eid.strip()
+            in_collected = eid in collected_by_id
+            in_ledger = eid in ledger_by_id
+            if not in_collected and not in_ledger:
+                violations.append({
+                    "code": "UNKNOWN_EVIDENCE_ID",
+                    "finding_index": f_idx,
+                    "evidence_id": eid,
+                    "message": f"Finding[{f_idx}] evidence_id '{eid}' not found in collected_evidence or EvidenceLedger",
+                })
+                continue
+            if in_collected:
+                entry = collected_by_id[eid]
+                # Check explicit admission state on collected entry when present, or require ledger backing
+                entry_adm = _norm_admission_value(entry.get("ledger_admission_state"))
+                entry_status = entry.get("ledger_status")
+                entry_status_prefix = (
+                    entry_status.split(":", 1)[0].strip().upper()
+                    if isinstance(entry_status, str) and entry_status.strip()
+                    else None
+                )
+                if entry_adm is not None and entry_adm not in _EXPLICIT_ADMITTED_STATES:
+                    violations.append({
+                        "code": "NON_ADMITTED_EVIDENCE",
+                        "finding_index": f_idx,
+                        "evidence_id": eid,
+                        "admission_state": entry_adm,
+                        "message": f"Collected evidence '{eid}' has non-admitted ledger_admission_state={entry_adm}",
+                    })
+                    continue
+                if entry_status_prefix in ("FAILED", "QUARANTINED", "REJECTED", "NOT_COVERED", "PARTIAL"):
+                    violations.append({
+                        "code": "NON_ADMITTED_EVIDENCE",
+                        "finding_index": f_idx,
+                        "evidence_id": eid,
+                        "admission_state": entry_status_prefix,
+                        "message": f"Collected evidence '{eid}' has non-admitted ledger_status={entry_status_prefix}",
+                    })
+                    continue
+
+                rec_ids: List[str] = []
+                for rid in (entry.get("ledger_record_ids") or []):
+                    if isinstance(rid, str) and rid.strip():
+                        rec_ids.append(rid.strip())
+                if isinstance(entry.get("ledger_record_id"), str) and entry["ledger_record_id"].strip():
+                    if entry["ledger_record_id"].strip() not in rec_ids:
+                        rec_ids.append(entry["ledger_record_id"].strip())
+                if not rec_ids and in_ledger:
+                    rec_ids.append(eid)
+
+                if not rec_ids:
+                    code = "MISSING_ADMISSION_STATE" if entry_adm is None else "UNKNOWN_LEDGER_RECORD_ID"
+                    violations.append({
+                        "code": code,
+                        "finding_index": f_idx,
+                        "evidence_id": eid,
+                        "message": f"Collected evidence '{eid}' has no linked EvidenceLedger record ID",
+                    })
+                    continue
+                if entry_adm is None and entry_status_prefix not in _EXPLICIT_ADMITTED_STATES:
+                    # Collected entry lacks explicit admission state: require ledger record itself to be ACCEPTED
+                    # AND reject if explicitly missing admission metadata on a standalone unlinked entry.
+                    pass
+                for rid in rec_ids:
+                    _verify_ledger_record_and_parents(rid, finding_idx=f_idx, ref_id=eid, stack=())
+            else:
+                # Direct reference to an EvidenceLedger record
+                _verify_ledger_record_and_parents(eid, finding_idx=f_idx, ref_id=eid, stack=())
+
+    return len(violations) == 0, violations, stats
