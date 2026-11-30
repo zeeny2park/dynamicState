@@ -67,6 +67,9 @@ DynamicState는 임베디드 Linux 환경의 실제 C/C++ 제품 프로세스를
 
 ## 2. 현황 및 기준선
 
+
+> **2026-11-30 상태 업데이트 (기준 `81e2ada` + Phase 1.2-C.2):** Focus Selection(Web Preflight/CLI/MCP)과 루틴 YAML/JSON 입력 계약, Fail-Closed 타겟 아이덴티티 검증 및 실제 MCP 2.3.0 stdio 클라이언트 프로토콜 E2E(`tests/test_mcp_protocol_e2e.py`)가 **IMPLEMENTED / TESTED** 상태입니다 (로컬 신뢰경계·포커스·MCP·타겟 ABI 회귀 329 passed, 0 failed, 1 skipped, 500 subtests passed). 실제 SSH 임베디드 보드 엔드포인트, GDB 9.2 호환성, GitHub Actions post-merge CI는 샌드박스 환경 제약으로 **ENVIRONMENT_VERIFIED: BLOCKED** 상태이며, push 후 CI 및 실기기 SSH 검증이 필요합니다.
+
 ### 2.1 이미 구현된 것으로 확인된 영역
 
 아래 항목은 PR #1의 변경 내용 및 관련 테스트·문서에서 확인된 구현이다.

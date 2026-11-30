@@ -204,3 +204,27 @@ Focused diagnosis enforces strict fail-closed verification:
 2. **Independent Live vs. Companion Build ID Verification:** The target's live executable GNU Build ID is read directly from the live process and is **never** substituted with the companion ELF's Build ID. If they differ or the live Build ID is unavailable, `identity_verified` stays `false` and no authoritative `LiveCaptureReceipt` is issued.
 3. **Zero-Stop Default:** Focused reads use `LOW_IMPACT` (`process_vm_readv` / `/proc` or the remote collector) without pausing the target process.
 4. **Safe Resume:** Resuming an investigation re-verifies the live target's canonical identity (`pid`, `host_identity`, `boot_id`, `process_start_time`, `live_build_id`, `companion_build_id`). If the process restarted or identity cannot be verified, prior evidence is invalidated rather than reused as current.
+
+---
+
+## 6. Input Contract, Precedence & Error Codes (Phase 1.2-C.2)
+
+### Supported YAML / JSON Fallback Parser Contract
+- **Supported**: Nested block mappings (`focus:`, `focus_selection:`, `target:`, `target.process_identity:`, `debug_image:`), block sequences (`buffers:`, `threads:`, scalars or mappings), single/double-quoted strings containing `#`, `:`, `[`, `]`, and escapes, empty `[]`/`{}`, integers, floats, booleans, and `null`.
+- **Explicitly Rejected** (fail fast, never silently skipped): Tab indentation, unclosed quotes, duplicate keys (in both YAML and JSON), non-mapping roots, unknown top-level/nested schema keys, simultaneous `focus` + `focus_selection` wrappers, flow collections (`{a: 1}`, `[1, 2]`), anchors/aliases (`&`/`*`), tags (`!`), block scalars (`|`/`>`), and multi-document streams (`---`).
+- **`time_limit_s`**: Must be a finite positive number in `(0, 3600]` (booleans, strings, `<= 0`, `NaN`, `Inf`, and `> 3600` are rejected).
+
+### Deterministic Input Precedence (Highest -> Lowest)
+1. Explicit CLI flags (`-d`, `--symptom`, `--time-limit`, `--focus-buffer`, `--focus-tid`) or MCP direct arguments (`debug_image`, `symptom`, `time_limit_s`, `focus_buffers`, `focus_tids`).
+2. Explicit `focus_selection` dictionary argument (MCP/API).
+3. Defaults loaded from `focus_file` (`.yaml` / `.yml` / `.json`).
+- Overriding `debug_image` refreshes both `companion_elf` and `build_id` from the overriding ELF.
+- `buffers` and `threads` merge in order (`focus_file` -> `focus_selection` -> explicit flags) with deterministic deduplication; conflicting `pool_expression` or `slot_index` on the same buffer expression raises `CONFLICTING_BUFFER_ENTRY`.
+
+### Stable `FocusSelectionError` Codes
+- CLI exits with code `2` and prints `error: <CODE>: <message>` (no traceback).
+- MCP returns `{"success": false, "error_code": "INVALID_PARAM", "focus_error_code": "<CODE>", "error": "<CODE>: <message>"}` (no traceback).
+- Codes: `FOCUS_FILE_NOT_FOUND`, `FOCUS_FILE_READ_ERROR`, `INVALID_FOCUS_FILE`, `INVALID_FOCUS_YAML`, `INVALID_FOCUS_JSON`, `DUPLICATE_YAML_KEY`, `DUPLICATE_JSON_KEY`, `INVALID_FOCUS_SCHEMA`, `INVALID_TIME_LIMIT`, `INVALID_TARGET_PID`, `TARGET_PID_MISMATCH`, `INVALID_BUFFER_EXPRESSION`, `CONFLICTING_BUFFER_ENTRY`, `RAW_ADDRESS_NOT_ALLOWED`, `INVALID_THREAD_TID`, `EMPTY_FOCUS_SELECTION`.
+
+### Explicit State Distinctions
+Parsing and normalizing a Focus Selection (`config_parsed=True`, `focus_normalized=True`) **never** marks `identity_verified=True`. Adapter init failures, local/SSH lookup errors, SSH timeouts, remote process exit, malformed identity responses, missing live Build IDs, live PID mismatches, and companion ELF Build ID mismatches are recorded explicitly in `identity_resolution` without silent exception swallowing, and fail closed at runtime capture.

@@ -487,6 +487,9 @@ def _read_live_process_identity(adapter: Any, pid: int, *, force: bool = False) 
             else:
                 pi = adapter.get_process_identity(int(pid))
             if pi is not None:
+                if isinstance(pi, (str, bytes, int, float, bool, list, tuple, set)):
+                    ident["_identity_error"] = "malformed_identity_response"
+                    return ident
                 if hasattr(pi, "to_dict"):
                     d = pi.to_dict()
                 elif isinstance(pi, dict):
@@ -1910,76 +1913,427 @@ class StaticPreflightJobManager:
             return out
 
 
-def _parse_simple_yaml_fallback(text: str) -> Dict[str, Any]:
-    """Minimal zero-dependency fallback parser for simple routine focus YAML files."""
-    out: Dict[str, Any] = {}
-    cur_list_key: Optional[str] = None
-    cur_item: Optional[Dict[str, Any]] = None
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].rstrip()
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if indent == 0 and ":" in stripped and not stripped.startswith("-"):
-            k, v = stripped.split(":", 1)
-            k = k.strip()
-            v = v.strip().strip('"').strip("'")
-            cur_item = None
-            if v == "":
-                out[k] = []
-                cur_list_key = k
-            else:
-                cur_list_key = None
-                if v.isdigit():
-                    out[k] = int(v)
+MAX_FOCUS_TIME_LIMIT_S = 3600.0
+
+ALLOWED_FOCUS_BLOCK_KEYS = frozenset({
+    "schema_version",
+    "target",
+    "debug_image",
+    "buffers",
+    "threads",
+    "selection_origin",
+    "mode",
+    "evidence_basis",
+    "preflight_token",
+    "selection_digest",
+    "generated_at",
+})
+
+ALLOWED_ROUTINE_TOP_LEVEL_KEYS = ALLOWED_FOCUS_BLOCK_KEYS | frozenset({
+    "symptom",
+    "time_limit_s",
+    "focus",
+    "focus_selection",
+})
+
+
+def validate_focus_time_limit(value: Any) -> float:
+    """Validate time_limit_s as a finite positive number within supported limits."""
+    import math
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise FocusSelectionError(
+            "INVALID_TIME_LIMIT",
+            f"time_limit_s must be a positive finite number <= {int(MAX_FOCUS_TIME_LIMIT_S)}s, got {value!r}",
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0 or fval > MAX_FOCUS_TIME_LIMIT_S:
+        raise FocusSelectionError(
+            "INVALID_TIME_LIMIT",
+            f"time_limit_s must be a positive finite number in (0, {int(MAX_FOCUS_TIME_LIMIT_S)}], got {value!r}",
+        )
+    return fval
+
+
+def _strip_yaml_comment(raw_line: str, line_no: int) -> str:
+    """Strip inline YAML `#` comment only when outside single/double quotes; reject unclosed quotes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    out_chars: List[str] = []
+    i = 0
+    n = len(raw_line)
+    while i < n:
+        ch = raw_line[i]
+        if in_double:
+            out_chars.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            out_chars.append(ch)
+            if ch == "'":
+                if i + 1 < n and raw_line[i + 1] == "'":
+                    out_chars.append("'")
+                    i += 1
                 else:
-                    try:
-                        out[k] = float(v)
-                    except ValueError:
-                        out[k] = v
-        elif stripped.startswith("- ") and cur_list_key is not None:
-            val_s = stripped[2:].strip()
-            if ":" in val_s and not val_s.startswith(("'", '"')):
-                mk, mv = val_s.split(":", 1)
-                mv_c = mv.strip().strip('"').strip("'")
-                cur_item = {mk.strip(): (int(mv_c) if mv_c.isdigit() else mv_c)}
-                out[cur_list_key].append(cur_item)
+                    in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+                out_chars.append(ch)
+            elif ch == "'":
+                in_single = True
+                out_chars.append(ch)
+            elif ch == "#" and (i == 0 or raw_line[i - 1].isspace()):
+                break
             else:
-                v_c = val_s.strip('"').strip("'")
-                cur_item = None
-                out[cur_list_key].append(int(v_c) if v_c.isdigit() else v_c)
-        elif cur_item is not None and ":" in stripped:
-            mk, mv = stripped.split(":", 1)
-            mv_c = mv.strip().strip('"').strip("'")
-            cur_item[mk.strip()] = int(mv_c) if mv_c.isdigit() else mv_c
+                out_chars.append(ch)
+        i += 1
+    if in_single or in_double:
+        raise FocusSelectionError(
+            "INVALID_FOCUS_YAML",
+            f"Malformed YAML at line {line_no}: unclosed quoted string",
+        )
+    return "".join(out_chars).rstrip()
+
+
+def _split_yaml_key_value(s: str, line_no: int) -> Optional[Tuple[str, str]]:
+    """Split `key: value` outside quotes. Returns None if no unquoted mapping colon exists."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for i, ch in enumerate(s):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == ":" and (i + 1 == len(s) or s[i + 1].isspace()):
+                key_raw = s[:i].strip()
+                val_raw = s[i + 1:].strip()
+                if not key_raw:
+                    raise FocusSelectionError(
+                        "INVALID_FOCUS_YAML",
+                        f"Malformed YAML at line {line_no}: empty mapping key",
+                    )
+                key_parsed = _parse_yaml_scalar(key_raw, line_no, key_mode=True)
+                if not isinstance(key_parsed, str) or not key_parsed.strip():
+                    raise FocusSelectionError(
+                        "INVALID_FOCUS_YAML",
+                        f"Malformed YAML at line {line_no}: mapping key must be a non-empty string",
+                    )
+                return key_parsed, val_raw
+    return None
+
+
+def _parse_yaml_scalar(val: str, line_no: int, *, key_mode: bool = False) -> Any:
+    """Parse a single YAML scalar strictly; reject unsupported flow/anchor/tag/block-scalar syntax."""
+    s = val.strip()
+    if s == "":
+        return ""
+    if s[0] == '"':
+        if len(s) < 2 or s[-1] != '"':
+            raise FocusSelectionError(
+                "INVALID_FOCUS_YAML",
+                f"Malformed YAML at line {line_no}: invalid double-quoted scalar {s!r}",
+            )
+        try:
+            return json.loads(s)
+        except Exception as exc:
+            raise FocusSelectionError(
+                "INVALID_FOCUS_YAML",
+                f"Malformed YAML at line {line_no}: invalid escape in double-quoted string: {exc}",
+            ) from exc
+    if s[0] == "'":
+        if len(s) < 2 or s[-1] != "'":
+            raise FocusSelectionError(
+                "INVALID_FOCUS_YAML",
+                f"Malformed YAML at line {line_no}: invalid single-quoted scalar {s!r}",
+            )
+        inner = s[1:-1]
+        # Verify no stray unescaped single quotes remain
+        if "'" in inner.replace("''", ""):
+            raise FocusSelectionError(
+                "INVALID_FOCUS_YAML",
+                f"Malformed YAML at line {line_no}: unescaped single quote in {s!r}",
+            )
+        return inner.replace("''", "'")
+
+    if not key_mode:
+        if s == "[]":
+            return []
+        if s == "{}":
+            return {}
+        if s[0] in ("{", "[", "&", "*", "!", "|", ">", "%", "@", "`"):
+            raise FocusSelectionError(
+                "INVALID_FOCUS_YAML",
+                f"Unsupported or malformed YAML construct at line {line_no}: {s!r}",
+            )
+        if s in ("null", "Null", "NULL", "~"):
+            return None
+        if s in ("true", "True", "TRUE"):
+            return True
+        if s in ("false", "False", "FALSE"):
+            return False
+        if re.match(r"^[+-]?[0-9]+$", s):
+            return int(s)
+        if re.match(r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$", s) or re.match(
+            r"^[+-]?[0-9]+[eE][+-]?[0-9]+$", s
+        ):
+            return float(s)
+        if s.lower() in (".nan", ".inf", "+.inf", "-.inf", "nan", "inf", "+inf", "-inf"):
+            return float(s.lstrip(".")) if s.lower().startswith(".") else float(s)
+    return s
+
+
+def _parse_simple_yaml_fallback(text: str) -> Dict[str, Any]:
+    """Strict zero-dependency fallback YAML parser for Focus configuration files.
+
+    Supports:
+    - Arbitrary nested block mappings (`key: value` / `key:\n  child: ...`)
+    - Block sequences of scalars or mappings (`- value`, `- key: val\n  key2: val2`)
+    - Single/double-quoted strings containing `#`, `:`, `[`, `]`, spaces, and escapes
+    - Empty inline `[]` / `{}` collections, ints, floats, booleans, and null
+
+    Explicitly rejects (raising ``FocusSelectionError``):
+    - Tabs in indentation, unclosed quotes, duplicate keys, non-mapping roots
+    - Multi-document streams, anchors/aliases (`&`/`*`), tags (`!`), block scalars (`|`/`>`),
+      and non-empty flow collections (`{a: 1}`, `[1, 2]`)
+    """
+    tokens: List[Tuple[int, int, str]] = []  # (line_no, indent, stripped)
+    seen_doc_start = False
+    for idx, raw_line in enumerate(text.splitlines(), start=1):
+        leading = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
+        if "\t" in leading:
+            raise FocusSelectionError(
+                "INVALID_FOCUS_YAML",
+                f"Malformed YAML at line {idx}: tab indentation is not allowed",
+            )
+        cleaned = _strip_yaml_comment(raw_line, idx)
+        stripped = cleaned.strip()
+        if not stripped:
+            continue
+        if stripped == "---":
+            if seen_doc_start or tokens:
+                raise FocusSelectionError(
+                    "INVALID_FOCUS_YAML",
+                    f"Unsupported multi-document YAML stream at line {idx}",
+                )
+            seen_doc_start = True
+            continue
+        if stripped == "...":
+            break
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        tokens.append((idx, indent, stripped))
+
+    if not tokens:
+        raise FocusSelectionError("INVALID_FOCUS_FILE", "Focus YAML file is empty")
+
+    pos = 0
+    n_tok = len(tokens)
+
+    def _parse_block(min_indent: int) -> Any:
+        nonlocal pos
+        if pos >= n_tok:
+            return None
+        line_no, indent, stripped = tokens[pos]
+        if indent < min_indent:
+            return None
+        if stripped == "-" or stripped.startswith("- "):
+            return _parse_seq(indent)
+        return _parse_map(indent)
+
+    def _parse_seq(seq_indent: int) -> List[Any]:
+        nonlocal pos
+        items: List[Any] = []
+        while pos < n_tok:
+            line_no, indent, stripped = tokens[pos]
+            if indent < seq_indent:
+                break
+            if indent > seq_indent:
+                raise FocusSelectionError(
+                    "INVALID_FOCUS_YAML",
+                    f"Malformed YAML indentation at line {line_no}",
+                )
+            if not (stripped == "-" or stripped.startswith("- ")):
+                break
+            rest = stripped[1:].strip() if stripped == "-" else stripped[2:].strip()
+            pos += 1
+            if rest == "":
+                if pos < n_tok and tokens[pos][1] > seq_indent:
+                    items.append(_parse_block(tokens[pos][1]))
+                else:
+                    items.append(None)
+                continue
+            kv = _split_yaml_key_value(rest, line_no)
+            if kv is not None:
+                k, v_raw = kv
+                item_map: Dict[str, Any] = {}
+                if v_raw == "":
+                    if pos < n_tok and tokens[pos][1] > seq_indent:
+                        item_map[k] = _parse_block(tokens[pos][1])
+                    else:
+                        item_map[k] = None
+                else:
+                    item_map[k] = _parse_yaml_scalar(v_raw, line_no)
+                # Consume any continuation keys indented deeper than `- `
+                if pos < n_tok and tokens[pos][1] > seq_indent:
+                    cont_indent = tokens[pos][1]
+                    if tokens[pos][2] == "-" or tokens[pos][2].startswith("- "):
+                        raise FocusSelectionError(
+                            "INVALID_FOCUS_YAML",
+                            f"Malformed YAML sequence item continuation at line {tokens[pos][0]}",
+                        )
+                    extra_map = _parse_map(cont_indent)
+                    for ek, ev in extra_map.items():
+                        if ek in item_map:
+                            raise FocusSelectionError(
+                                "DUPLICATE_YAML_KEY",
+                                f"Duplicate YAML key '{ek}' in sequence item near line {line_no}",
+                            )
+                        item_map[ek] = ev
+                items.append(item_map)
+            else:
+                items.append(_parse_yaml_scalar(rest, line_no))
+        return items
+
+    def _parse_map(map_indent: int) -> Dict[str, Any]:
+        nonlocal pos
+        mapping: Dict[str, Any] = {}
+        while pos < n_tok:
+            line_no, indent, stripped = tokens[pos]
+            if indent < map_indent:
+                break
+            if indent > map_indent:
+                raise FocusSelectionError(
+                    "INVALID_FOCUS_YAML",
+                    f"Malformed YAML indentation at line {line_no}",
+                )
+            if stripped == "-" or stripped.startswith("- "):
+                break
+            kv = _split_yaml_key_value(stripped, line_no)
+            if kv is None:
+                raise FocusSelectionError(
+                    "INVALID_FOCUS_YAML",
+                    f"Malformed YAML mapping entry at line {line_no}: {stripped!r}",
+                )
+            k, v_raw = kv
+            if k in mapping:
+                raise FocusSelectionError(
+                    "DUPLICATE_YAML_KEY",
+                    f"Duplicate YAML key '{k}' at line {line_no}",
+                )
+            pos += 1
+            if v_raw == "":
+                if pos < n_tok and tokens[pos][1] > map_indent:
+                    mapping[k] = _parse_block(tokens[pos][1])
+                else:
+                    mapping[k] = None
+            else:
+                mapping[k] = _parse_yaml_scalar(v_raw, line_no)
+        return mapping
+
+    first_line, first_indent, first_stripped = tokens[0]
+    if first_indent != 0 or first_stripped == "-" or first_stripped.startswith("- "):
+        raise FocusSelectionError(
+            "INVALID_FOCUS_FILE",
+            f"Focus YAML root must be a mapping/object at indent 0 (line {first_line})",
+        )
+    result = _parse_map(0)
+    if pos < n_tok:
+        raise FocusSelectionError(
+            "INVALID_FOCUS_YAML",
+            f"Unexpected trailing YAML content at line {tokens[pos][0]}: {tokens[pos][2]!r}",
+        )
+    if not isinstance(result, dict):
+        raise FocusSelectionError("INVALID_FOCUS_FILE", "Focus YAML root must decode to a mapping/object")
+    return result
+
+
+def _json_unique_pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise FocusSelectionError("DUPLICATE_JSON_KEY", f"Duplicate JSON key '{k}' in focus file")
+        out[k] = v
     return out
 
 
 def load_focus_selection_file(path: str) -> Dict[str, Any]:
-    """Load a routine focus configuration file in YAML (.yaml/.yml) or JSON (.json) format."""
-    if not path or not isinstance(path, str):
+    """Load a routine focus configuration file in YAML (.yaml/.yml) or JSON (.json) format.
+
+    Detects duplicate keys, malformed syntax, and non-object roots deterministically across
+    both PyYAML and the zero-dependency fallback parser.
+    """
+    if not path or not isinstance(path, str) or not path.strip():
         raise FocusSelectionError("INVALID_FOCUS_FILE", "focus_file path must be a non-empty string")
     if not os.path.exists(path):
         raise FocusSelectionError("FOCUS_FILE_NOT_FOUND", f"Focus file not found: '{path}'")
+    if os.path.isdir(path):
+        raise FocusSelectionError("INVALID_FOCUS_FILE", f"Focus file path is a directory: '{path}'")
     try:
         raw_text = open(path, "r", encoding="utf-8").read()
     except OSError as exc:
         raise FocusSelectionError("FOCUS_FILE_READ_ERROR", f"Unable to read focus file '{path}': {exc}") from exc
 
+    if not raw_text.strip():
+        raise FocusSelectionError("INVALID_FOCUS_FILE", f"Focus file '{path}' is empty")
+
     ext = os.path.splitext(path)[1].lower()
     data: Any = None
-    if ext == ".json" or raw_text.lstrip().startswith("{"):
+    if ext == ".json" or raw_text.lstrip().startswith(("{", "[")):
         try:
-            data = json.loads(raw_text)
+            data = json.loads(raw_text, object_pairs_hook=_json_unique_pairs_hook)
+        except FocusSelectionError:
+            raise
         except Exception as exc:
             raise FocusSelectionError("INVALID_FOCUS_JSON", f"Malformed JSON in focus file '{path}': {exc}") from exc
     else:
         try:
             import yaml  # type: ignore
-            data = yaml.safe_load(raw_text)
+
+            class _UniqueKeySafeLoader(yaml.SafeLoader):
+                pass
+
+            def _construct_mapping(loader: Any, node: Any, deep: bool = False) -> Dict[str, Any]:
+                mapping: Dict[str, Any] = {}
+                for key_node, value_node in node.value:
+                    key = loader.construct_object(key_node, deep=deep)
+                    if not isinstance(key, str):
+                        raise FocusSelectionError(
+                            "INVALID_FOCUS_YAML",
+                            f"YAML mapping key must be a string, got {key!r}",
+                        )
+                    if key in mapping:
+                        raise FocusSelectionError(
+                            "DUPLICATE_YAML_KEY",
+                            f"Duplicate YAML key '{key}' in focus file '{path}'",
+                        )
+                    mapping[key] = loader.construct_object(value_node, deep=deep)
+                return mapping
+
+            _UniqueKeySafeLoader.add_constructor(
+                yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+                _construct_mapping,
+            )
+            data = yaml.load(raw_text, Loader=_UniqueKeySafeLoader)
         except ImportError:
             data = _parse_simple_yaml_fallback(raw_text)
+        except FocusSelectionError:
+            raise
         except Exception as exc:
             raise FocusSelectionError("INVALID_FOCUS_YAML", f"Malformed YAML in focus file '{path}': {exc}") from exc
 
@@ -1991,11 +2345,17 @@ def load_focus_selection_file(path: str) -> Dict[str, Any]:
 def _coerce_buffer_entry(item: Any) -> Dict[str, Any]:
     if isinstance(item, str):
         expr = item.strip()
+        if not expr:
+            raise FocusSelectionError("INVALID_BUFFER_EXPRESSION", "Buffer expression cannot be empty")
         return {"expression": expr, "symbol_path": expr, "evidence_basis": "RUNTIME_SYMBOL_EVAL"}
     if isinstance(item, dict):
         d = dict(item)
         if not d.get("evidence_basis"):
-            d["evidence_basis"] = "POOL_SCAN" if d.get("pool_expression") or d.get("slot_index") is not None else "RUNTIME_SYMBOL_EVAL"
+            d["evidence_basis"] = (
+                "POOL_SCAN"
+                if d.get("pool_expression") or d.get("slot_index") is not None
+                else "RUNTIME_SYMBOL_EVAL"
+            )
         return d
     raise FocusSelectionError("INVALID_BUFFER_EXPRESSION", f"Unsupported buffer entry: {item!r}")
 
@@ -2003,20 +2363,90 @@ def _coerce_buffer_entry(item: Any) -> Dict[str, Any]:
 def _coerce_thread_entry(item: Any) -> Dict[str, Any]:
     if isinstance(item, bool):
         raise FocusSelectionError("INVALID_THREAD_TID", f"Invalid thread TID: {item!r}")
-    if isinstance(item, int) or (isinstance(item, str) and item.strip().isdigit()):
-        return {"tid": int(str(item).strip()), "evidence_basis": "RUNTIME_THREAD_INSPECT"}
+    if isinstance(item, int):
+        if item <= 0:
+            raise FocusSelectionError("INVALID_THREAD_TID", f"Thread TID must be a positive integer, got {item!r}")
+        return {"tid": int(item), "evidence_basis": "RUNTIME_THREAD_INSPECT"}
+    if isinstance(item, str) and item.strip().isdigit():
+        iv = int(item.strip())
+        if iv <= 0:
+            raise FocusSelectionError("INVALID_THREAD_TID", f"Thread TID must be a positive integer, got {item!r}")
+        return {"tid": iv, "evidence_basis": "RUNTIME_THREAD_INSPECT"}
     if isinstance(item, dict):
         d = dict(item)
+        if "tid" in d:
+            tv = d["tid"]
+            if isinstance(tv, bool) or not (isinstance(tv, int) or (isinstance(tv, str) and tv.strip().isdigit())):
+                raise FocusSelectionError("INVALID_THREAD_TID", f"Invalid thread TID: {tv!r}")
+            if int(str(tv).strip()) <= 0:
+                raise FocusSelectionError("INVALID_THREAD_TID", f"Thread TID must be a positive integer, got {tv!r}")
         if not d.get("evidence_basis"):
             d["evidence_basis"] = "RUNTIME_THREAD_INSPECT"
         return d
     raise FocusSelectionError("INVALID_THREAD_TID", f"Unsupported thread entry: {item!r}")
 
 
+def _dedupe_buffer_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Deterministically deduplicate buffers while rejecting conflicting pool/slot metadata."""
+    by_expr: Dict[str, Dict[str, Any]] = {}
+    ordered: List[Dict[str, Any]] = []
+    for entry in entries:
+        raw_expr = str(entry.get("expression") or entry.get("symbol_path") or "").strip()
+        key = _normalize_expr(raw_expr) or raw_expr
+        if key in by_expr:
+            prev = by_expr[key]
+            for meta_k in ("pool_expression", "slot_index"):
+                pv = prev.get(meta_k)
+                nv = entry.get(meta_k)
+                if pv is not None and nv is not None and str(pv) != str(nv):
+                    raise FocusSelectionError(
+                        "CONFLICTING_BUFFER_ENTRY",
+                        f"Conflicting {meta_k} for duplicate buffer '{raw_expr}': {pv!r} vs {nv!r}",
+                    )
+                if pv is None and nv is not None:
+                    prev[meta_k] = nv
+            continue
+        by_expr[key] = entry
+        ordered.append(entry)
+    return ordered
+
+
+def _dedupe_thread_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen: Set[int] = set()
+    ordered: List[Dict[str, Any]] = []
+    for entry in entries:
+        tid_raw = entry.get("tid")
+        if tid_raw is not None and str(tid_raw).strip().isdigit():
+            tid_int = int(str(tid_raw).strip())
+            if tid_int in seen:
+                continue
+            seen.add(tid_int)
+        ordered.append(entry)
+    return ordered
+
+
+def _classify_identity_lookup_exception(exc: Exception, *, is_remote: bool) -> str:
+    msg = str(exc).lower()
+    if isinstance(exc, TimeoutError) or type(exc).__name__ == "TimeoutExpired" or "timed out" in msg or "timeout" in msg:
+        return "ssh_timeout" if is_remote else "local_identity_lookup_timeout"
+    if (
+        isinstance(exc, (ProcessLookupError, FileNotFoundError))
+        or "no such process" in msg
+        or "exited" in msg
+        or "not running" in msg
+        or "esrch" in msg
+    ):
+        return "remote_process_exited" if is_remote else "local_process_not_found"
+    prefix = "remote_identity_lookup_failed" if is_remote else "local_identity_lookup_failed"
+    return f"{prefix}:{type(exc).__name__}"
+
+
 def build_focus_selection_from_inputs(
     pid: int,
     *,
     debug_image: Optional[str] = None,
+    symptom: Optional[str] = None,
+    time_limit_s: Optional[float] = None,
     adapter: Any = None,
     target: Any = None,
     focus_file: Optional[str] = None,
@@ -2027,63 +2457,204 @@ def build_focus_selection_from_inputs(
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Build and validate a canonical focus_selection from YAML/JSON file, dict, and/or CLI/MCP flags.
 
-    Supports both full canonical ``focus_selection`` payloads and concise routine YAML files:
-        symptom: "worker pool check"
-        debug_image: /path/to/app_nostrip
-        buffers:
-          - gpMem->buffers[9]
-        threads:
-          - 12345
+    Deterministic precedence (highest to lowest):
+      1. Explicit CLI/MCP direct parameters (`debug_image`, `symptom`, `time_limit_s`, `focus_buffers`, `focus_tids`)
+      2. Explicit `focus_selection` dict parameter
+      3. `focus_file` YAML/JSON defaults
 
-    When ``target.process_identity`` or ``debug_image.build_id`` is omitted in concise routine inputs,
-    live target identity is resolved directly from the live adapter (never substituting companion ELF
-    Build ID for an unavailable live target Build ID).
+    State distinction guarantee:
+      Parsing & normalizing a Focus Selection NEVER sets ``identity_verified = True``.
+      Any adapter initialization failure, live identity lookup error, SSH timeout, remote exit,
+      malformed response, missing live Build ID, or companion Build ID mismatch is recorded
+      explicitly in ``file_defaults["identity_resolution"]`` (never silently swallowed), while
+      preserving safe fail-closed downstream verification.
 
-    Returns ``(normalized_focus_selection_or_None, file_defaults_dict)``.
+    Returns ``(normalized_focus_selection_or_None, resolved_defaults_and_metadata_dict)``.
     """
-    file_defaults: Dict[str, Any] = {}
-    merged: Dict[str, Any] = {}
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        raise FocusSelectionError("INVALID_TARGET_PID", f"Target PID must be an integer > 1, got {pid!r}")
 
-    if focus_file:
+    if time_limit_s is not None:
+        validate_focus_time_limit(time_limit_s)
+    if debug_image is not None and not isinstance(debug_image, str):
+        raise FocusSelectionError("INVALID_FOCUS_SCHEMA", f"debug_image must be a string, got {type(debug_image).__name__}")
+    if symptom is not None and not isinstance(symptom, str):
+        raise FocusSelectionError("INVALID_FOCUS_SCHEMA", f"symptom must be a string, got {type(symptom).__name__}")
+    if focus_buffers is not None and not isinstance(focus_buffers, (list, tuple)):
+        raise FocusSelectionError("INVALID_BUFFER_EXPRESSION", "focus_buffers must be a list of buffer expressions")
+    if focus_tids is not None and not isinstance(focus_tids, (list, tuple)):
+        raise FocusSelectionError("INVALID_THREAD_TID", "focus_tids must be a list of positive integer TIDs")
+
+    file_defaults: Dict[str, Any] = {}
+    file_merged: Dict[str, Any] = {}
+
+    if focus_file is not None:
         file_data = load_focus_selection_file(focus_file)
-        # Allow either nested `focus:` / `focus_selection:` or top-level routine YAML keys
-        if isinstance(file_data.get("focus_selection"), dict):
-            merged = dict(file_data["focus_selection"])
-        elif isinstance(file_data.get("focus"), dict):
-            merged = dict(file_data["focus"])
+        unknown_top = sorted(set(file_data.keys()) - ALLOWED_ROUTINE_TOP_LEVEL_KEYS)
+        if unknown_top:
+            raise FocusSelectionError(
+                "INVALID_FOCUS_SCHEMA",
+                f"Unsupported top-level key(s) in focus file: {', '.join(unknown_top)}",
+            )
+        if "focus" in file_data and "focus_selection" in file_data:
+            raise FocusSelectionError(
+                "INVALID_FOCUS_SCHEMA",
+                "Focus file cannot specify both 'focus' and 'focus_selection' simultaneously",
+            )
+        if "focus_selection" in file_data:
+            if not isinstance(file_data["focus_selection"], dict):
+                raise FocusSelectionError("INVALID_FOCUS_SCHEMA", "'focus_selection' in focus file must be an object")
+            unknown_nested = sorted(set(file_data["focus_selection"].keys()) - ALLOWED_FOCUS_BLOCK_KEYS)
+            if unknown_nested:
+                raise FocusSelectionError(
+                    "INVALID_FOCUS_SCHEMA",
+                    f"Unsupported key(s) in focus_selection: {', '.join(unknown_nested)}",
+                )
+            file_merged = dict(file_data["focus_selection"])
+        elif "focus" in file_data:
+            if not isinstance(file_data["focus"], dict):
+                raise FocusSelectionError("INVALID_FOCUS_SCHEMA", "'focus' in focus file must be an object")
+            unknown_nested = sorted(set(file_data["focus"].keys()) - ALLOWED_FOCUS_BLOCK_KEYS)
+            if unknown_nested:
+                raise FocusSelectionError(
+                    "INVALID_FOCUS_SCHEMA",
+                    f"Unsupported key(s) in focus: {', '.join(unknown_nested)}",
+                )
+            file_merged = dict(file_data["focus"])
         else:
-            merged = dict(file_data)
-        for dk in ("symptom", "debug_image", "time_limit_s"):
-            if dk in file_data and file_data[dk] not in (None, ""):
-                if dk == "debug_image" and isinstance(file_data[dk], dict):
-                    comp_p = file_data[dk].get("companion_elf")
-                    if comp_p:
-                        file_defaults["debug_image"] = str(comp_p)
-                else:
-                    file_defaults[dk] = file_data[dk]
+            file_merged = dict(file_data)
+
+        if "symptom" in file_data and file_data["symptom"] is not None:
+            if not isinstance(file_data["symptom"], str):
+                raise FocusSelectionError("INVALID_FOCUS_SCHEMA", "'symptom' in focus file must be a string")
+            if file_data["symptom"].strip():
+                file_defaults["symptom"] = file_data["symptom"]
+        if "time_limit_s" in file_data and file_data["time_limit_s"] is not None:
+            file_defaults["time_limit_s"] = validate_focus_time_limit(file_data["time_limit_s"])
+        if "debug_image" in file_data and file_data["debug_image"] is not None:
+            raw_fdbg = file_data["debug_image"]
+            if isinstance(raw_fdbg, str):
+                if raw_fdbg.strip():
+                    file_defaults["debug_image"] = raw_fdbg.strip()
+            elif isinstance(raw_fdbg, dict):
+                comp_p = raw_fdbg.get("companion_elf")
+                if comp_p is not None and not isinstance(comp_p, str):
+                    raise FocusSelectionError("INVALID_FOCUS_SCHEMA", "'debug_image.companion_elf' must be a string")
+                if comp_p and comp_p.strip():
+                    file_defaults["debug_image"] = comp_p.strip()
+            else:
+                raise FocusSelectionError(
+                    "INVALID_FOCUS_SCHEMA",
+                    "'debug_image' in focus file must be a path string or object",
+                )
 
     if focus_selection is not None:
         if not isinstance(focus_selection, dict):
             raise FocusSelectionError("INVALID_FOCUS_SELECTION", "focus_selection must be a JSON object")
-        merged = {**merged, **focus_selection}
+        unknown_fs = sorted(set(focus_selection.keys()) - ALLOWED_FOCUS_BLOCK_KEYS)
+        if unknown_fs:
+            raise FocusSelectionError(
+                "INVALID_FOCUS_SCHEMA",
+                f"Unsupported key(s) in focus_selection: {', '.join(unknown_fs)}",
+            )
 
-    has_any = bool(merged or focus_buffers or focus_tids)
+    has_any = bool(
+        focus_file is not None
+        or focus_selection is not None
+        or focus_buffers is not None
+        or focus_tids is not None
+    )
     if not has_any:
         return None, file_defaults
 
-    eff_debug_image = debug_image or file_defaults.get("debug_image")
-    if isinstance(merged.get("debug_image"), str) and not eff_debug_image:
-        eff_debug_image = merged["debug_image"]
+    # Merge file_merged and focus_selection with deterministic precedence (focus_selection > file_merged)
+    merged: Dict[str, Any] = dict(file_merged)
+    if focus_selection is not None:
+        for k, v in focus_selection.items():
+            if k in ("buffers", "threads"):
+                continue  # combined deterministically below
+            merged[k] = v
 
-    raw_buffers = list(merged.get("buffers") or [])
-    if focus_buffers:
-        raw_buffers.extend(focus_buffers)
-    coerced_buffers = [_coerce_buffer_entry(b) for b in raw_buffers]
+    # Validate nested `target` and `debug_image` types strictly before use
+    raw_tgt = merged.get("target")
+    if raw_tgt is not None and not isinstance(raw_tgt, dict):
+        raise FocusSelectionError("INVALID_FOCUS_SCHEMA", "'target' must be an object")
+    tgt_dict = dict(raw_tgt) if isinstance(raw_tgt, dict) else {}
 
-    raw_threads = list(merged.get("threads") or [])
-    if focus_tids:
-        raw_threads.extend(focus_tids)
-    coerced_threads = [_coerce_thread_entry(t) for t in raw_threads]
+    raw_pi = tgt_dict.get("process_identity")
+    if raw_pi is not None and not isinstance(raw_pi, dict):
+        raise FocusSelectionError("INVALID_FOCUS_SCHEMA", "'target.process_identity' must be an object")
+    pi_dict = dict(raw_pi) if isinstance(raw_pi, dict) else {}
+
+    # Explicit PID mismatch check against requested PID
+    for pid_field, raw_p in (("target.pid", tgt_dict.get("pid")), ("target.process_identity.pid", pi_dict.get("pid"))):
+        if raw_p is not None:
+            if isinstance(raw_p, bool) or not str(raw_p).strip().isdigit() or int(str(raw_p).strip()) <= 1:
+                raise FocusSelectionError("INVALID_TARGET_PID", f"{pid_field} must be an integer > 1, got {raw_p!r}")
+            if int(str(raw_p).strip()) != int(pid):
+                raise FocusSelectionError(
+                    "TARGET_PID_MISMATCH",
+                    f"Focus selection {pid_field}={int(str(raw_p).strip())} does not match requested pid={pid}",
+                )
+
+    raw_dbg_merged = merged.get("debug_image")
+    if raw_dbg_merged is not None and not isinstance(raw_dbg_merged, (str, dict)):
+        raise FocusSelectionError("INVALID_FOCUS_SCHEMA", "'debug_image' must be a path string or object")
+    dbg_dict = dict(raw_dbg_merged) if isinstance(raw_dbg_merged, dict) else {}
+
+    # Deterministic debug_image precedence: explicit arg > focus_selection > focus_file
+    fs_debug_image: Optional[str] = None
+    if isinstance(focus_selection, dict) and focus_selection.get("debug_image") is not None:
+        fs_dbg_val = focus_selection["debug_image"]
+        if isinstance(fs_dbg_val, str) and fs_dbg_val.strip():
+            fs_debug_image = fs_dbg_val.strip()
+        elif isinstance(fs_dbg_val, dict) and isinstance(fs_dbg_val.get("companion_elf"), str) and fs_dbg_val["companion_elf"].strip():
+            fs_debug_image = fs_dbg_val["companion_elf"].strip()
+    elif isinstance(raw_dbg_merged, str) and raw_dbg_merged.strip():
+        fs_debug_image = raw_dbg_merged.strip()
+    elif isinstance(dbg_dict.get("companion_elf"), str) and dbg_dict["companion_elf"].strip():
+        fs_debug_image = dbg_dict["companion_elf"].strip()
+
+    explicit_dbg_override = bool(debug_image and debug_image.strip())
+    eff_debug_image = (
+        debug_image.strip()
+        if explicit_dbg_override
+        else (fs_debug_image or file_defaults.get("debug_image"))
+    )
+    if eff_debug_image:
+        file_defaults["debug_image"] = eff_debug_image
+    if symptom is not None and symptom.strip():
+        file_defaults["symptom"] = symptom
+    if time_limit_s is not None:
+        file_defaults["time_limit_s"] = float(time_limit_s)
+
+    # Validate & combine buffers in deterministic order: focus_file -> focus_selection -> explicit focus_buffers
+    raw_buffers: List[Any] = []
+    for src_name, src_val in (
+        ("focus_file.buffers", file_merged.get("buffers")),
+        ("focus_selection.buffers", focus_selection.get("buffers") if isinstance(focus_selection, dict) else None),
+        ("focus_buffers", list(focus_buffers) if focus_buffers is not None else None),
+    ):
+        if src_val is None:
+            continue
+        if not isinstance(src_val, list):
+            raise FocusSelectionError("INVALID_BUFFER_EXPRESSION", f"{src_name} must be a list")
+        raw_buffers.extend(src_val)
+    coerced_buffers = _dedupe_buffer_entries([_coerce_buffer_entry(b) for b in raw_buffers])
+
+    # Validate & combine threads in deterministic order: focus_file -> focus_selection -> explicit focus_tids
+    raw_threads: List[Any] = []
+    for src_name, src_val in (
+        ("focus_file.threads", file_merged.get("threads")),
+        ("focus_selection.threads", focus_selection.get("threads") if isinstance(focus_selection, dict) else None),
+        ("focus_tids", list(focus_tids) if focus_tids is not None else None),
+    ):
+        if src_val is None:
+            continue
+        if not isinstance(src_val, list):
+            raise FocusSelectionError("INVALID_THREAD_TID", f"{src_name} must be a list")
+        raw_threads.extend(src_val)
+    coerced_threads = _dedupe_thread_entries([_coerce_thread_entry(t) for t in raw_threads])
 
     if not coerced_buffers and not coerced_threads and not merged.get("mode"):
         raise FocusSelectionError(
@@ -2091,13 +2662,22 @@ def build_focus_selection_from_inputs(
             "Focus configuration must specify at least one buffer expression or thread TID",
         )
 
-    # Resolve live target identity only when concise routine input omits target.process_identity
-    tgt_dict = dict(merged.get("target")) if isinstance(merged.get("target"), dict) else {}
-    pi_dict = dict(tgt_dict.get("process_identity")) if isinstance(tgt_dict.get("process_identity"), dict) else {}
-    dbg_dict = dict(merged.get("debug_image")) if isinstance(merged.get("debug_image"), dict) else {}
+    # Explicit identity resolution tracking (NEVER claims identity_verified=True here)
+    is_remote_req = bool(isinstance(target, dict) and target.get("remote_host")) or bool(
+        adapter is not None and hasattr(adapter, "is_remote") and adapter.is_remote()
+    )
+    identity_resolution: Dict[str, Any] = {
+        "config_parsed": True,
+        "focus_normalized": False,
+        "identity_verified": False,
+        "status": "unverified",
+        "reason": None,
+        "live_build_id": None,
+        "companion_build_id": None,
+    }
 
     eff_adapter = adapter
-    if eff_adapter is None and (not pi_dict or not dbg_dict.get("build_id")):
+    if eff_adapter is None and (not pi_dict or not dbg_dict.get("build_id") or explicit_dbg_override):
         try:
             if isinstance(target, dict) and target.get("remote_host"):
                 from .target_adapter import RemoteSshTargetAdapter
@@ -2112,23 +2692,49 @@ def build_focus_selection_from_inputs(
             else:
                 from .target_adapter import LocalTargetAdapter
                 eff_adapter = LocalTargetAdapter()
-        except Exception:
+        except Exception as exc:
             eff_adapter = None
+            identity_resolution["status"] = "failed"
+            identity_resolution["reason"] = f"adapter_init_failed:{type(exc).__name__}"
 
     live_pi: Dict[str, Any] = {}
-    if eff_adapter is not None and isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+    if eff_adapter is not None and identity_resolution["reason"] is None:
         try:
-            live_pi = _read_live_process_identity(eff_adapter, int(pid), force=True)
-        except Exception:
+            raw_live = _read_live_process_identity(eff_adapter, int(pid), force=True)
+            if not isinstance(raw_live, dict):
+                identity_resolution["status"] = "failed"
+                identity_resolution["reason"] = "malformed_identity_response"
+            elif raw_live.get("_identity_error"):
+                err_tok = str(raw_live["_identity_error"])
+                err_low = err_tok.lower()
+                identity_resolution["status"] = "failed"
+                if "timeout" in err_low:
+                    identity_resolution["reason"] = "ssh_timeout" if is_remote_req else "local_identity_lookup_timeout"
+                elif any(k in err_low for k in ("processlookup", "filenotfound", "exited", "notfound", "esrch")):
+                    identity_resolution["reason"] = "remote_process_exited" if is_remote_req else "local_process_not_found"
+                elif "malformed" in err_low:
+                    identity_resolution["reason"] = "malformed_identity_response"
+                else:
+                    prefix = "remote_identity_lookup_failed" if is_remote_req else "local_identity_lookup_failed"
+                    identity_resolution["reason"] = f"{prefix}:{err_tok}"
+            else:
+                live_pi = raw_live
+        except Exception as exc:
+            identity_resolution["status"] = "failed"
+            identity_resolution["reason"] = _classify_identity_lookup_exception(exc, is_remote=is_remote_req)
+
+    # Check live PID consistency before copying any live_pi fields
+    if live_pi:
+        live_pid_val = _parse_positive_int(live_pi.get("pid"))
+        if live_pid_val is not None and live_pid_val != int(pid):
+            identity_resolution["status"] = "mismatch"
+            identity_resolution["reason"] = "live_pid_mismatch"
             live_pi = {}
 
     if "pid" not in tgt_dict or tgt_dict["pid"] is None:
         tgt_dict["pid"] = int(pid)
     if "transport" not in tgt_dict:
-        is_rem = bool(isinstance(target, dict) and target.get("remote_host")) or bool(
-            eff_adapter is not None and hasattr(eff_adapter, "is_remote") and eff_adapter.is_remote()
-        )
-        tgt_dict["transport"] = "ssh" if is_rem else "local"
+        tgt_dict["transport"] = "ssh" if is_remote_req else "local"
     if "host" not in tgt_dict:
         tgt_dict["host"] = (
             str(target["remote_host"])
@@ -2142,21 +2748,53 @@ def build_focus_selection_from_inputs(
                 pi_dict[pk] = live_pi[pk]
     tgt_dict["process_identity"] = pi_dict
 
-    if eff_debug_image and not dbg_dict.get("companion_elf"):
+    live_bid = _norm_build_id(live_pi.get("build_id") or live_pi.get("exe_build_id")) if live_pi else None
+    identity_resolution["live_build_id"] = live_bid
+
+    # Handle companion ELF path and Build ID (never substituting companion Build ID for live_build_id)
+    if explicit_dbg_override:
         dbg_dict["companion_elf"] = str(eff_debug_image)
+        dbg_dict.pop("build_id", None)
+    elif eff_debug_image and not dbg_dict.get("companion_elf"):
+        dbg_dict["companion_elf"] = str(eff_debug_image)
+
+    comp_bid: Optional[str] = None
+    if eff_debug_image and os.path.isfile(str(eff_debug_image)):
+        try:
+            c_info = inspect_elf(str(eff_debug_image))
+            comp_bid = _norm_build_id(getattr(c_info, "build_id", None))
+            if getattr(c_info, "architecture", None) and (explicit_dbg_override or not dbg_dict.get("arch")):
+                dbg_dict["arch"] = str(c_info.architecture)
+        except Exception:
+            comp_bid = None
+    identity_resolution["companion_build_id"] = comp_bid
+
     if not dbg_dict.get("build_id"):
-        # Populate selection build_id from companion ELF only if explicitly provided, else from live_pi
-        if eff_debug_image and os.path.exists(str(eff_debug_image)):
-            try:
-                c_info = inspect_elf(str(eff_debug_image))
-                if getattr(c_info, "build_id", None):
-                    dbg_dict["build_id"] = str(c_info.build_id).strip().lower()
-                if getattr(c_info, "architecture", None) and not dbg_dict.get("arch"):
-                    dbg_dict["arch"] = str(c_info.architecture)
-            except Exception:
-                pass
-        elif live_pi.get("build_id"):
-            dbg_dict["build_id"] = str(live_pi["build_id"]).strip().lower()
+        if comp_bid:
+            dbg_dict["build_id"] = comp_bid
+        elif live_bid:
+            dbg_dict["build_id"] = live_bid
+
+    # Classify non-failure identity resolution outcome explicitly (always identity_verified=False)
+    if identity_resolution["reason"] is None:
+        if not live_pi and not pi_dict:
+            identity_resolution["status"] = "unverified"
+            identity_resolution["reason"] = "missing_live_process_identity"
+        elif live_pi and not live_bid:
+            identity_resolution["status"] = "unverified"
+            identity_resolution["reason"] = "missing_live_build_id"
+        elif comp_bid and live_bid and comp_bid != live_bid:
+            identity_resolution["status"] = "mismatch"
+            identity_resolution["reason"] = "companion_build_id_mismatch"
+        elif eff_debug_image and os.path.isfile(str(eff_debug_image)) and not comp_bid:
+            identity_resolution["status"] = "unverified"
+            identity_resolution["reason"] = "missing_companion_build_id"
+        elif live_pi and all(live_pi.get(k) for k in ("host_identity", "boot_id", "process_start_time")) and live_bid:
+            identity_resolution["status"] = "resolved"
+            identity_resolution["reason"] = None
+        else:
+            identity_resolution["status"] = "unverified"
+            identity_resolution["reason"] = "incomplete_live_identity"
 
     payload: Dict[str, Any] = {
         "schema_version": merged.get("schema_version") or FOCUS_SELECTION_SCHEMA_VERSION,
@@ -2172,7 +2810,16 @@ def build_focus_selection_from_inputs(
         payload["evidence_basis"] = merged["evidence_basis"]
     if merged.get("preflight_token"):
         payload["preflight_token"] = merged["preflight_token"]
-    if merged.get("selection_digest") and not focus_buffers and not focus_tids and focus_selection is not None:
+    if (
+        merged.get("selection_digest")
+        and not focus_buffers
+        and not focus_tids
+        and not explicit_dbg_override
+        and focus_selection is not None
+    ):
         payload["selection_digest"] = merged["selection_digest"]
 
-    return normalize_and_validate_focus_selection(payload), file_defaults
+    normalized = normalize_and_validate_focus_selection(payload)
+    identity_resolution["focus_normalized"] = True
+    file_defaults["identity_resolution"] = identity_resolution
+    return normalized, file_defaults

@@ -8,6 +8,13 @@
 
 ---
 
+
+> **Status Update (2026-11-30, Baseline `81e2ada` + Phase 1.2-C.2 Focus Input Contract Closure):**
+> - **IMPLEMENTED**: Strict Focus YAML/JSON schema & zero-dependency fallback parser (`extractor/preflight_focus.py`), explicit non-swallowing identity resolution failure tracking, deterministic CLI/MCP precedence & stable `FocusSelectionError` codes (`extractor/cli.py`, `scripts/mcp_server.py`).
+> - **TESTED**: Local regression suite (`329 passed, 0 failed, 1 skipped, 500 subtests passed`), including real MCP 2.3.0 stdio client protocol E2E (`tests/test_mcp_protocol_e2e.py` — init, tool discovery, schema, `focus_file`, `focus_buffers`/`focus_tids`, invalid input, report generation, server restart & reconnection) and x86_64 C99 collector build (`make -C target/collector dist`).
+> - **ENVIRONMENT_VERIFIED**: **BLOCKED** for real remote SSH endpoint (`tests/test_ssh_focus_e2e.py` skipped — no live SSH target in sandbox), `aarch64` cross-build (`aarch64-linux-gnu-gcc` unavailable), GDB 9.2 compatibility (`gdb` unavailable), and GitHub Actions CI (cannot push/trigger workflows from sandbox).
+> - **ACCEPTED**: **CONDITIONAL GO** pending push + GitHub Actions CI (`test.yml`, `embedded-matrix.yml`, `gdb92.yml`) and live SSH target verification.
+
 ## 1. Executive Summary
 
 This report delivers a rigorous, source-code-grounded functional gap analysis of the `dynamicState` repository at commit `9a3b684563fc1861acf6d6dd5b73c4fe8e365631`. 

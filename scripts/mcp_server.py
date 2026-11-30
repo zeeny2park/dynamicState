@@ -879,8 +879,11 @@ def runtime_diagnose_process(
         if isinstance(ssh_port, bool) or not isinstance(ssh_port, int) or not (1 <= ssh_port <= 65535):
             return _format_watch_result({"success": False, "error": f"Invalid ssh_port '{ssh_port}': must be integer in 1..65535", "error_code": "INVALID_PARAM"})
         if time_limit_s is not None:
-            if isinstance(time_limit_s, bool) or not isinstance(time_limit_s, (int, float)) or not math.isfinite(time_limit_s) or time_limit_s <= 0:
-                return _format_watch_result({"success": False, "error": f"Invalid time_limit_s '{time_limit_s}': must be a positive finite number", "error_code": "INVALID_PARAM"})
+            from extractor.preflight_focus import FocusSelectionError as _FSE, validate_focus_time_limit as _vtl
+            try:
+                time_limit_s = _vtl(time_limit_s)
+            except _FSE as _exc:
+                return _format_watch_result({"success": False, "error": f"{_exc.code}: {_exc}", "error_code": "INVALID_PARAM", "focus_error_code": _exc.code})
         from extractor.human_report import diagnose_with_summary
         lang = "ko" if str(language or "en").strip().lower().startswith("ko") else "en"
         remote_target = None
@@ -901,12 +904,14 @@ def runtime_diagnose_process(
         eff_debug_image = debug_image
         eff_symptom = symptom
         eff_time_limit_s = time_limit_s
-        if focus_selection is not None or focus_file or focus_buffers or focus_tids:
+        if focus_selection is not None or focus_file is not None or focus_buffers is not None or focus_tids is not None:
             from extractor.preflight_focus import FocusSelectionError, build_focus_selection_from_inputs
             try:
                 eff_focus_selection, file_defaults = build_focus_selection_from_inputs(
                     pid,
                     debug_image=eff_debug_image,
+                    symptom=eff_symptom,
+                    time_limit_s=eff_time_limit_s,
                     target=remote_target,
                     focus_file=focus_file,
                     focus_selection=focus_selection,
@@ -915,12 +920,17 @@ def runtime_diagnose_process(
                     selection_origin="mcp",
                 )
             except FocusSelectionError as exc:
-                return _format_watch_result({"success": False, "error": f"{exc.code}: {exc}", "error_code": "INVALID_PARAM"})
-            if not eff_debug_image and file_defaults.get("debug_image"):
+                return _format_watch_result({
+                    "success": False,
+                    "error": f"{exc.code}: {exc}",
+                    "error_code": "INVALID_PARAM",
+                    "focus_error_code": exc.code,
+                })
+            if file_defaults.get("debug_image"):
                 eff_debug_image = str(file_defaults["debug_image"])
-            if not eff_symptom and file_defaults.get("symptom"):
+            if file_defaults.get("symptom"):
                 eff_symptom = str(file_defaults["symptom"])
-            if eff_time_limit_s is None and file_defaults.get("time_limit_s") is not None:
+            if file_defaults.get("time_limit_s") is not None:
                 eff_time_limit_s = float(file_defaults["time_limit_s"])
         out, summary = diagnose_with_summary(
             pid, debug_image=eff_debug_image, symptom=eff_symptom, time_limit_s=eff_time_limit_s,

@@ -1975,12 +1975,27 @@ def main():
         eff_debug_image = args.debug_image
         eff_symptom = args.symptom
         eff_time_limit_s = args.time_limit_s
-        if args.focus_file or args.focus_buffers or args.focus_tids:
-            from .preflight_focus import FocusSelectionError, build_focus_selection_from_inputs
+        from .preflight_focus import (
+            FocusSelectionError,
+            build_focus_selection_from_inputs,
+            validate_focus_time_limit,
+        )
+        if isinstance(args.pid, bool) or not isinstance(args.pid, int) or args.pid <= 1:
+            print(f"error: INVALID_TARGET_PID: Target PID must be an integer > 1, got {args.pid!r}", file=sys.stderr)
+            sys.exit(2)
+        if eff_time_limit_s is not None:
+            try:
+                eff_time_limit_s = validate_focus_time_limit(eff_time_limit_s)
+            except FocusSelectionError as exc:
+                print(f"error: {exc.code}: {exc}", file=sys.stderr)
+                sys.exit(2)
+        if args.focus_file is not None or args.focus_buffers is not None or args.focus_tids is not None:
             try:
                 focus_selection, file_defaults = build_focus_selection_from_inputs(
                     args.pid,
                     debug_image=eff_debug_image,
+                    symptom=eff_symptom,
+                    time_limit_s=eff_time_limit_s,
                     target=remote_target,
                     focus_file=args.focus_file,
                     focus_buffers=args.focus_buffers,
@@ -1990,11 +2005,11 @@ def main():
             except FocusSelectionError as exc:
                 print(f"error: {exc.code}: {exc}", file=sys.stderr)
                 sys.exit(2)
-            if not eff_debug_image and file_defaults.get("debug_image"):
+            if file_defaults.get("debug_image"):
                 eff_debug_image = str(file_defaults["debug_image"])
-            if not eff_symptom and file_defaults.get("symptom"):
+            if file_defaults.get("symptom"):
                 eff_symptom = str(file_defaults["symptom"])
-            if eff_time_limit_s is None and file_defaults.get("time_limit_s") is not None:
+            if file_defaults.get("time_limit_s") is not None:
                 eff_time_limit_s = float(file_defaults["time_limit_s"])
         result, summary = diagnose_with_summary(
             args.pid, debug_image=eff_debug_image, symptom=eff_symptom, time_limit_s=eff_time_limit_s,
