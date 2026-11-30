@@ -603,6 +603,130 @@ def _run_suite_against_bins(
     return aggregated
 
 
+
+def evaluate_revision_comparison(
+    base_payload: Dict[str, Any],
+    cand_payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Validate and compare two benchmark result payloads with strict integrity checks.
+
+    Raises ``ValueError`` with a machine-readable prefix on:
+    - ``INCOMPLETE_BENCHMARK_ARTIFACT``: missing SHA, empty scenarios, missing required stats/verdict
+    - ``BINARY_FINGERPRINT_MISMATCH``: differing target binary sha256 or build_id
+    - ``SCENARIO_SET_MISMATCH``: baseline and candidate executed different scenario sets
+
+    Distinguishes:
+    - ``performance_improvement``
+    - ``verdict_improvement``
+    - ``coverage_improvement``
+    - ``correctness_regression``
+    Never reports ``speedup_x`` when candidate timed out, failed, or regressed in correctness.
+    """
+    for tag, p in (("baseline", base_payload), ("candidate", cand_payload)):
+        if not isinstance(p, dict):
+            raise ValueError(f"INCOMPLETE_BENCHMARK_ARTIFACT: {tag} payload must be a dict")
+        sha = str(p.get("git_sha") or "").strip()
+        if len(sha) < 7:
+            raise ValueError(f"INCOMPLETE_BENCHMARK_ARTIFACT: {tag} missing git_sha")
+        scs = p.get("scenarios")
+        if not isinstance(scs, list) or not scs:
+            raise ValueError(f"INCOMPLETE_BENCHMARK_ARTIFACT: {tag} has no scenarios")
+        for s in scs:
+            if not isinstance(s, dict) or not s.get("scenario"):
+                raise ValueError(f"INCOMPLETE_BENCHMARK_ARTIFACT: {tag} scenario missing name")
+            ws = s.get("wall_stats")
+            if not isinstance(ws, dict) or "median_s" not in ws or "p95_s" not in ws:
+                raise ValueError(f"INCOMPLETE_BENCHMARK_ARTIFACT: {tag} scenario '{s.get('scenario')}' missing wall_stats")
+            if not s.get("verdict"):
+                raise ValueError(f"INCOMPLETE_BENCHMARK_ARTIFACT: {tag} scenario '{s.get('scenario')}' missing verdict")
+
+    # Verify identical binary fingerprints when present in both payloads
+    b_bins = base_payload.get("binaries") or {}
+    c_bins = cand_payload.get("binaries") or {}
+    for bk in sorted(set(b_bins.keys()) & set(c_bins.keys())):
+        for fp_k in ("sha256", "build_id"):
+            bv = (b_bins.get(bk) or {}).get(fp_k)
+            cv = (c_bins.get(bk) or {}).get(fp_k)
+            if bv and cv and str(bv) != str(cv):
+                raise ValueError(
+                    f"BINARY_FINGERPRINT_MISMATCH: binary '{bk}' {fp_k} differs (baseline={bv}, candidate={cv})"
+                )
+
+    base_map = {s["scenario"]: s for s in base_payload["scenarios"]}
+    cand_map = {s["scenario"]: s for s in cand_payload["scenarios"]}
+    missing_in_cand = sorted(set(base_map.keys()) - set(cand_map.keys()))
+    missing_in_base = sorted(set(cand_map.keys()) - set(base_map.keys()))
+    if missing_in_cand or missing_in_base:
+        raise ValueError(
+            f"SCENARIO_SET_MISMATCH: missing_in_candidate={missing_in_cand}, missing_in_baseline={missing_in_base}"
+        )
+
+    _DEF_VERDICTS = frozenset({"HEALTHY", "CONFIRMED_FAULT", "PROBABLE_FAULT", "FAULT"})
+    deltas: List[Dict[str, Any]] = []
+    for sc in sorted(base_map.keys()):
+        b_row = base_map[sc]
+        c_row = cand_map[sc]
+        b_med = float(b_row["wall_stats"]["median_s"])
+        c_med = float(c_row["wall_stats"]["median_s"])
+        b_timed_out = any(sr == "BUDGET_EXHAUSTED" for sr in (b_row.get("stop_reasons") or [b_row.get("stop_reason")]))
+        c_timed_out = any(sr == "BUDGET_EXHAUSTED" for sr in (c_row.get("stop_reasons") or [c_row.get("stop_reason")]))
+        b_failed = bool(b_row.get("failed_checks", 0)) or b_row.get("verdict") == "ABORTED"
+        c_failed = bool(c_row.get("failed_checks", 0)) or c_row.get("verdict") == "ABORTED"
+
+        b_v = str(b_row["verdict"])
+        c_v = str(c_row["verdict"])
+        verdict_consistent = (b_v == c_v)
+        verdict_improvement = (b_v in ("INCONCLUSIVE", "ABORTED") and c_v in _DEF_VERDICTS and not c_timed_out and not c_failed)
+        correctness_regression = (
+            c_timed_out
+            or c_failed
+            or (b_v in _DEF_VERDICTS and c_v in ("INCONCLUSIVE", "ABORTED"))
+            or (b_v == "CONFIRMED_FAULT" and c_v == "HEALTHY")
+            or (b_v == "HEALTHY" and c_v == "CONFIRMED_FAULT")
+        )
+        coverage_improvement = int(c_row.get("checks_run") or 0) > int(b_row.get("checks_run") or 0)
+
+        if c_timed_out or c_failed:
+            speedup = None
+            note = "candidate_failed_or_timed_out"
+        elif correctness_regression:
+            speedup = None
+            note = "correctness_regression"
+        elif b_timed_out or b_failed:
+            speedup = None
+            note = "baseline_timed_out_or_failed_candidate_completed"
+        else:
+            speedup = round(b_med / c_med, 2) if c_med > 0 else None
+            note = "both_completed"
+
+        perf_improvement = bool(speedup is not None and speedup > 1.0 and not correctness_regression)
+        deltas.append({
+            "scenario": sc,
+            "baseline_median_s": b_med,
+            "candidate_median_s": c_med,
+            "baseline_p95_s": float(b_row["wall_stats"]["p95_s"]),
+            "candidate_p95_s": float(c_row["wall_stats"]["p95_s"]),
+            "baseline_diag_rss_med_kb": (b_row.get("rss_stats") or {}).get("median_kb"),
+            "candidate_diag_rss_med_kb": (c_row.get("rss_stats") or {}).get("median_kb"),
+            "speedup_x": speedup,
+            "comparison_note": note,
+            "baseline_verdict": b_v,
+            "candidate_verdict": c_v,
+            "verdict_consistent": verdict_consistent,
+            "performance_improvement": perf_improvement,
+            "verdict_improvement": verdict_improvement,
+            "coverage_improvement": coverage_improvement,
+            "correctness_regression": correctness_regression,
+        })
+
+    return {
+        "baseline_sha": base_payload["git_sha"],
+        "candidate_sha": cand_payload["git_sha"],
+        "missing_scenarios": {"missing_in_candidate": missing_in_cand, "missing_in_baseline": missing_in_base},
+        "deltas": deltas,
+    }
+
+
 def _compare_two_revisions(
     rev_a: str,
     rev_b: str,

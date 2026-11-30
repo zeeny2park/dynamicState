@@ -9,11 +9,14 @@
 
 ## 1. 진행 중
 
-현재 진행 중인 작업 없음 (모든 로드맵 및 후속 조치 병합 완료).
+Phase 1.3-C3 외부 검증 및 릴리스 준비 진행 중 (로컬 구현·단위/통합 테스트 완료, 외부 CI/실 SSH/실제품 검증은 BLOCKED).
 
 ## 2. 대기 (시작 전)
 
-대기 중인 필수 작업 없음.
+- **GitHub Actions CI (`test.yml`, `embedded-matrix.yml`, `gdb92.yml`)**: push 후 원격 워크플로 실행 결과 확인 필요 (**BLOCKED**).
+- **실제 SSH 임베디드 보드 E2E (`tests/test_ssh_focus_e2e.py`)**: 실 Linux `sshd` 타깃 필요 (**BLOCKED**).
+- **실제 100K+ LOC C/C++ 제품 검증 (`docs/REAL_PROJECT_VALIDATION_PROCEDURE.md`, `scripts/run_real_product_validation.sh`)**: 인가된 제품 바이너리 필요 (**BLOCKED**).
+- **`aarch64` 크로스 빌드 및 GDB 9.2 호환성**: 해당 툴체인/런타임 필요 (**BLOCKED**).
 
 ## 3. 미처리 항목 및 검토 완료 내역
 
@@ -91,3 +94,4 @@
 | 2026-11-30 03:45 | Phase 1.3 대형 프로세스(100K+ LOC) 진단 성능 및 판정 신뢰성 개선 (`e1ccc1e` 기반): `threads.py` `_apply_exact_source_line` mtime 기반 소스 줄 캐시(23.59s→<0.01s), `static_location_candidates.py` `_build_program` $O(F\times L)$→`bisect` $O(L\log L+F\log L)$ 및 `_lock_calls` fast-path(28.22s→<1.5s), `dwarf_indexer.py` `resolve_code_address` $O(\log F)$ 구간 인덱스·메모이제이션(4.52s→<0.01s) 및 `_parse_line_file_table` 타임아웃 상한, `expert_diagnostic_engine.py` `continue_investigation` 실시간 `elapsed_ms` 기준 예산 확장 및 실패 카운터 리셋. 102K LOC 48스레드 벤치마크 `22.56s(INCONCLUSIVE/BUDGET_EXHAUSTED)` → `4.88s(HEALTHY, 17/17)` (4.62배 단축), 102K LOC 데드락 `18.88s` → `4.19s(CONFIRMED_FAULT)` (4.51배 단축). 신규 회귀 테스트 `tests/test_phase1_3_large_process_perf_and_verdict.py` 포함 **102 passed, 0 failed, 39 subtests passed** (실제 SSH/GDB 9.2/GitHub Actions CI는 샌드박스 미실행 BLOCKED → CONDITIONAL GO) |
 | 2026-11-30 07:45 | Phase 1.3-C 성능 최적화 클로저 및 독립 검증 (`ddf7e73` 기반): `threads.py` 총 32 MiB 바이트 상한·LRU·스레드 안전·mtime/size 무효화 소스 캐시 + hit/miss 계측, `dwarf_indexer.py` `resolve_code_address()` 중복 `low_pc`/동일 스팬/누락 `high_pc`/변경 무효화 정합성 보강, `test_phase1_3_large_process_perf_and_verdict.py` 엄격 증거 추적성·정상/결함 Resume 분리·레시피 예외 격리 보강, `tests/test_phase1_3c_validation.py` 캐시·DWARF/정적 차분 검증 추가, `benchmarks/large_process_profile.py` 5회 반복(median/p95/min/max/peak RSS/캐시·DWARF·증거 연계) 및 `--compare-revisions` 워크트리 비교 구현. [Implemented=완료 | Locally tested=135 passed, 0 failed, 2 skipped, 73 subtests passed + 5x 반복(`D`: median 4.473s/p95 4.669s `HEALTHY`, `F`: median 3.286s/p95 4.061s `CONFIRMED_FAULT`) + 동일 바이너리 비교(`e1ccc1e`→`ddf7e73`: `D` 21.059s→4.375s 4.81x, `F` 8.383s→3.339s 2.51x) | CI verified=NOT_EXECUTED_IN_SANDBOX | Real embedded verified=BLOCKED(실 SSH/aarch64/GDB 9.2 미보유) | Blocked=실제 100K+ LOC 제품 바이너리·실 SSH·CI] |
 | 2026-11-30 08:55 | Phase 1.3-C2 클로저 (`df5c3a4` 기반): P0-1 `validate_finding_evidence_authority()` 엄격 증거 권한·부모 체인 검증(`evidence_ledger.py`), P0-2 `read_memory_batch()` 절단/비정상/개수불일치/예외/부분락실패 격리 및 `lock_read_errors` `limitations` 노출 보강(`threads.py`), P1-1 격리 서브프로세스 기반 시나리오별 독립 `diagnostic_peak_rss_kb` vs `harness_rss_kb` 측정, P1-2 `--compare-revisions` 40자 SHA/Build ID/컴파일러/시나리오 동일성/타임아웃 speedup 차단(`e1ccc1e`→`df5c3a4` 5회 반복: `D` 23.739s `INCONCLUSIVE`→5.243s `HEALTHY`, `F` 18.753s→5.015s 3.74x), P1-3 개별 vs 배치 원격 읽기 비교, P1-4 `REAL_PROJECT_VALIDATION_PROCEDURE.md` JSON 템플릿 추가. [구현=완료 | 로컬 테스트=145 passed, 0 failed, 2 skipped, 80 subtests passed | CI=BLOCKED(미실행) | 실 SSH/임베디드/실제품=BLOCKED] → **CONDITIONAL GO** |
+| 2026-11-30 10:25 | Phase 1.3-C3 릴리스 준비 및 외부 검증 클로저 (`b7c3930` 기반): `validate_finding_evidence_authority()` 중복 원장/수집 ID·충돌 승인 상태·모호 매핑·중복 부모 참조 거부 및 유효 공유 부모 DAG 보존(`evidence_ledger.py`), `evaluate_revision_comparison()` 아티팩트 완결성·바이너리 지문 일치·시나리오 동일성·성능/판정/커버리지 개선 대 회귀 분리(`benchmarks/large_process_profile.py`), `docs/REAL_PROJECT_VALIDATION_PROCEDURE.md` 및 `scripts/run_real_product_validation.sh` 보강. [로컬 구현·테스트=162 passed, 0 failed, 2 skipped, 80 subtests passed | 합성 5회 반복(`D`: 5.025s `HEALTHY`, `F`: 4.860s `CONFIRMED_FAULT`) & `e1ccc1e`→`df5c3a4` 비교 유지 | CI=NOT_EXECUTED(BLOCKED) | 실 SSH/임베디드(`aarch64`, GDB 9.2)/실제품 100K+ LOC=BLOCKED] → **CONDITIONAL GO** |

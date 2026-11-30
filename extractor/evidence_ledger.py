@@ -2899,19 +2899,21 @@ def validate_finding_evidence_authority(
     collected_evidence: List[Dict[str, Any]],
     ledger: Optional[EvidenceLedger],
 ) -> Tuple[bool, List[Dict[str, Any]], Dict[str, int]]:
-    """Strictly validate that every Finding evidence reference resolves to an explicitly
-    ACCEPTED EvidenceLedger record with a valid, cycle-free, admitted parent chain.
+    """Strictly validate that every Finding evidence reference resolves to ONE unambiguous,
+    explicitly ACCEPTED EvidenceLedger record with a valid, cycle-free, admitted parent chain.
 
     Rules (fail-closed):
-    1. Every Finding must carry at least one non-empty evidence_id.
-    2. Missing, empty, or ambiguous admission state is NEVER treated as admitted.
-    3. Every referenced ledger_record_id (or direct EvidenceLedger evidence_id) must exist
-       in ``ledger`` with ``admission_state == ACCEPTED``.
-    4. References to FAILED, QUARANTINED, REJECTED, NOT_COVERED, or PARTIAL records are rejected.
-    5. ``parent_evidence_ids`` are recursively verified against ``ledger`` for existence,
-       ``ACCEPTED`` admission state, and absence of cycles.
-    6. Legitimate multi-level provenance (Finding -> derived evidence -> admitted parent -> root)
-       is preserved and counted.
+    1. Detect duplicate EvidenceLedger evidence_ids and duplicate collected_evidence evidence_ids
+       (never silently overwrite earlier records; reject conflicting admission states and ambiguous
+       identity mappings).
+    2. Reject empty or malformed evidence IDs.
+    3. Missing, empty, or ambiguous admission state NEVER establishes admission.
+    4. Every referenced ledger_record_id (or direct EvidenceLedger evidence_id) must exist
+       unambiguously in ``ledger`` with ``admission_state == ACCEPTED``.
+    5. Reject references to FAILED, QUARANTINED, REJECTED, NOT_COVERED, or PARTIAL records.
+    6. Reject duplicate parent references within a single record's ``parent_evidence_ids``,
+       while preserving valid DAGs where multiple distinct children share an admitted parent
+       and valid multi-level derived provenance with multiple independent parents.
     """
     violations: List[Dict[str, Any]] = []
     stats = {
@@ -2924,15 +2926,78 @@ def validate_finding_evidence_authority(
         violations.append({"code": "MISSING_LEDGER", "message": "EvidenceLedger is None"})
         return False, violations, stats
 
-    ledger_by_id: Dict[str, EvidenceRecord] = {}
-    for rec in ledger.get_records():
-        if rec.evidence_id:
-            ledger_by_id[str(rec.evidence_id)] = rec
+    # Group ledger records by evidence_id without silent overwriting
+    ledger_groups: Dict[str, List[EvidenceRecord]] = {}
+    for idx_r, rec in enumerate(ledger.get_records()):
+        raw_id = getattr(rec, "evidence_id", None)
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            violations.append({
+                "code": "MALFORMED_EVIDENCE_ID",
+                "record_index": idx_r,
+                "message": f"EvidenceLedger record[{idx_r}] has empty or malformed evidence_id {raw_id!r}",
+            })
+            continue
+        ledger_groups.setdefault(raw_id.strip(), []).append(rec)
 
+    duplicate_ledger_ids: Set[str] = set()
+    ledger_by_id: Dict[str, EvidenceRecord] = {}
+    for eid_k, recs in ledger_groups.items():
+        if len(recs) > 1:
+            duplicate_ledger_ids.add(eid_k)
+            states = {_norm_admission_value(getattr(r, "admission_state", None)) for r in recs}
+            violations.append({
+                "code": "DUPLICATE_LEDGER_EVIDENCE_ID",
+                "evidence_id": eid_k,
+                "count": len(recs),
+                "message": f"Duplicate EvidenceLedger evidence_id '{eid_k}' ({len(recs)} records)",
+            })
+            if len(states) > 1:
+                violations.append({
+                    "code": "CONFLICTING_ADMISSION_STATE",
+                    "evidence_id": eid_k,
+                    "states": sorted(str(s) for s in states),
+                    "message": f"Conflicting admission states for duplicate ledger evidence_id '{eid_k}': {sorted(str(s) for s in states)}",
+                })
+        else:
+            ledger_by_id[eid_k] = recs[0]
+
+    # Group collected_evidence by evidence_id without silent overwriting
+    collected_groups: Dict[str, List[Dict[str, Any]]] = {}
+    for idx_c, entry in enumerate(collected_evidence or []):
+        if not isinstance(entry, dict):
+            continue
+        if "evidence_id" in entry:
+            raw_cid = entry.get("evidence_id")
+            if not isinstance(raw_cid, str) or not raw_cid.strip():
+                violations.append({
+                    "code": "MALFORMED_EVIDENCE_ID",
+                    "collected_index": idx_c,
+                    "message": f"collected_evidence[{idx_c}] has empty or malformed evidence_id {raw_cid!r}",
+                })
+                continue
+            collected_groups.setdefault(raw_cid.strip(), []).append(entry)
+
+    duplicate_collected_ids: Set[str] = set()
     collected_by_id: Dict[str, Dict[str, Any]] = {}
-    for entry in (collected_evidence or []):
-        if isinstance(entry, dict) and entry.get("evidence_id"):
-            collected_by_id[str(entry["evidence_id"])] = entry
+    for cid_k, entries in collected_groups.items():
+        if len(entries) > 1:
+            duplicate_collected_ids.add(cid_k)
+            states = {_norm_admission_value(e.get("ledger_admission_state")) for e in entries}
+            violations.append({
+                "code": "DUPLICATE_COLLECTED_EVIDENCE_ID",
+                "evidence_id": cid_k,
+                "count": len(entries),
+                "message": f"Duplicate collected_evidence evidence_id '{cid_k}' ({len(entries)} entries)",
+            })
+            if len(states) > 1:
+                violations.append({
+                    "code": "CONFLICTING_ADMISSION_STATE",
+                    "evidence_id": cid_k,
+                    "states": sorted(str(s) for s in states),
+                    "message": f"Conflicting admission states for duplicate collected evidence_id '{cid_k}': {sorted(str(s) for s in states)}",
+                })
+        else:
+            collected_by_id[cid_k] = entries[0]
 
     def _verify_ledger_record_and_parents(
         rec_id: str,
@@ -2941,6 +3006,15 @@ def validate_finding_evidence_authority(
         ref_id: str,
         stack: Tuple[str, ...],
     ) -> bool:
+        if rec_id in duplicate_ledger_ids:
+            violations.append({
+                "code": "AMBIGUOUS_EVIDENCE_IDENTITY",
+                "finding_index": finding_idx,
+                "evidence_id": ref_id,
+                "record_id": rec_id,
+                "message": f"Record '{rec_id}' maps to multiple duplicate EvidenceLedger entries",
+            })
+            return False
         if rec_id in stack:
             violations.append({
                 "code": "INVALID_PARENT_CHAIN",
@@ -2984,6 +3058,7 @@ def validate_finding_evidence_authority(
 
         stats["admitted_records_verified"] += 1
         parents = list(getattr(rec, "parent_evidence_ids", None) or [])
+        seen_parents_on_rec: Set[str] = set()
         next_stack = stack + (rec_id,)
         all_ok = True
         for p_id in parents:
@@ -2997,7 +3072,20 @@ def validate_finding_evidence_authority(
                 })
                 all_ok = False
                 continue
-            if _verify_ledger_record_and_parents(p_id.strip(), finding_idx=finding_idx, ref_id=ref_id, stack=next_stack):
+            p_clean = p_id.strip()
+            if p_clean in seen_parents_on_rec:
+                violations.append({
+                    "code": "DUPLICATE_PARENT_REFERENCE",
+                    "finding_index": finding_idx,
+                    "evidence_id": ref_id,
+                    "record_id": rec_id,
+                    "parent_id": p_clean,
+                    "message": f"Duplicate parent reference '{p_clean}' on record '{rec_id}'",
+                })
+                all_ok = False
+                continue
+            seen_parents_on_rec.add(p_clean)
+            if _verify_ledger_record_and_parents(p_clean, finding_idx=finding_idx, ref_id=ref_id, stack=next_stack):
                 stats["parent_links_verified"] += 1
             else:
                 all_ok = False
@@ -3017,12 +3105,20 @@ def validate_finding_evidence_authority(
             stats["evidence_refs_checked"] += 1
             if not isinstance(raw_eid, str) or not raw_eid.strip():
                 violations.append({
-                    "code": "MISSING_EVIDENCE_ID",
+                    "code": "MALFORMED_EVIDENCE_ID" if raw_eid is not None and raw_eid != "" else "MISSING_EVIDENCE_ID",
                     "finding_index": f_idx,
-                    "message": f"Finding[{f_idx}] contains empty evidence_id {raw_eid!r}",
+                    "message": f"Finding[{f_idx}] contains empty or malformed evidence_id {raw_eid!r}",
                 })
                 continue
             eid = raw_eid.strip()
+            if eid in duplicate_collected_ids or eid in duplicate_ledger_ids:
+                violations.append({
+                    "code": "AMBIGUOUS_EVIDENCE_IDENTITY",
+                    "finding_index": f_idx,
+                    "evidence_id": eid,
+                    "message": f"Finding[{f_idx}] evidence_id '{eid}' is ambiguous due to duplicate records",
+                })
+                continue
             in_collected = eid in collected_by_id
             in_ledger = eid in ledger_by_id
             if not in_collected and not in_ledger:
@@ -3035,7 +3131,6 @@ def validate_finding_evidence_authority(
                 continue
             if in_collected:
                 entry = collected_by_id[eid]
-                # Check explicit admission state on collected entry when present, or require ledger backing
                 entry_adm = _norm_admission_value(entry.get("ledger_admission_state"))
                 entry_status = entry.get("ledger_status")
                 entry_status_prefix = (
@@ -3081,14 +3176,9 @@ def validate_finding_evidence_authority(
                         "message": f"Collected evidence '{eid}' has no linked EvidenceLedger record ID",
                     })
                     continue
-                if entry_adm is None and entry_status_prefix not in _EXPLICIT_ADMITTED_STATES:
-                    # Collected entry lacks explicit admission state: require ledger record itself to be ACCEPTED
-                    # AND reject if explicitly missing admission metadata on a standalone unlinked entry.
-                    pass
                 for rid in rec_ids:
                     _verify_ledger_record_and_parents(rid, finding_idx=f_idx, ref_id=eid, stack=())
             else:
-                # Direct reference to an EvidenceLedger record
                 _verify_ledger_record_and_parents(eid, finding_idx=f_idx, ref_id=eid, stack=())
 
     return len(violations) == 0, violations, stats

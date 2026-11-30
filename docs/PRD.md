@@ -76,6 +76,9 @@ DynamicState는 임베디드 Linux 환경의 실제 C/C++ 제품 프로세스를
 
 > **2026-11-30 Phase 1.3-C2 상태 업데이트 (기준 `df5c3a4` + Phase 1.3-C2 클로저):** **구현·로컬 테스트 완료**: 엄격 증거 권한·부모 체인 검증(`validate_finding_evidence_authority`), 원격 배치 읽기 실패/절단 격리, 격리 서브프로세스 독립 RSS 측정 및 5회 반복 동일 바이너리 비교(`e1ccc1e`→`df5c3a4`: `D` 23.739s `INCONCLUSIVE`→5.243s `HEALTHY`, `F` 18.753s→5.015s 3.74x), 로컬 회귀 **145 passed, 0 failed, 2 skipped, 80 subtests passed**. **외부 검증 BLOCKED**: GitHub Actions CI(`test.yml`, `embedded-matrix.yml`, `gdb92.yml`), 실제 SSH 임베디드 보드, `aarch64`, GDB 9.2 및 실제 100K+ LOC 제품 바이너리 검증은 샌드박스 미보유로 **BLOCKED** 유지(**CONDITIONAL GO**).
 
+
+> **2026-11-30 Phase 1.3-C3 상태 업데이트 (기준 `b7c3930` + Phase 1.3-C3 릴리스 준비):** **구현·로컬 검증 완료**: 증거 권한 중복/충돌 ID 검증(`validate_finding_evidence_authority`), 벤치마크 비교 무결성 평가기(`evaluate_revision_comparison`), 실제 제품 검증 절차 및 실행 스크립트(`scripts/run_real_product_validation.sh`), 로컬 회귀 **162 passed, 0 failed, 2 skipped, 80 subtests passed**. **외부 검증 BLOCKED**: GitHub Actions CI(`test.yml`, `embedded-matrix.yml`, `gdb92.yml`), 실제 Linux `sshd` 원격 E2E, `aarch64`, GDB 9.2, 실제 100K+ LOC 제품 바이너리 검증은 샌드박스 미보유로 **BLOCKED** (**CONDITIONAL GO**).
+
 ### 2.1 이미 구현된 것으로 확인된 영역
 
 아래 항목은 PR #1의 변경 내용 및 관련 테스트·문서에서 확인된 구현이다.
