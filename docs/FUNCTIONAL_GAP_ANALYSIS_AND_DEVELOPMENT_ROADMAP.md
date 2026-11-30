@@ -21,6 +21,13 @@
 > - **Large-Process Benchmark (102,045 LOC C++)**: `D_large_100k_48threads` improved from **22.564s (`INCONCLUSIVE`, `BUDGET_EXHAUSTED`)** to **4.880s (`HEALTHY`, 17/17 checks)** (4.62x speedup); `F_large_100k_known_deadlock` improved from **18.882s** to **4.186s (`CONFIRMED_FAULT`)** (4.51x speedup).
 > - **Verification**: `102 passed, 0 failed, 39 subtests passed` (`test_phase1_3_large_process_perf_and_verdict.py`, `test_phase1_2c2_focus_input_contract.py`, `test_mcp_protocol_e2e.py`, `test_target_abi_*`, `test_target_collector.py`). Real remote SSH endpoint, `aarch64` cross-build, GDB 9.2, and GitHub Actions CI remain **ENVIRONMENT_VERIFIED: BLOCKED** in this sandbox -> **CONDITIONAL GO**.
 
+
+> **Status Update (2026-11-30, Baseline `ddf7e73` + Phase 1.3-C Performance Optimization Closure & Independent Validation):**
+> - **Implemented**: Total-byte-bounded (32 MiB) thread-safe LRU source cache (`extractor/inspection/threads.py`), 100% reference-equivalent DWARF interval lookup & mutation invalidation (`extractor/dwarf_indexer.py`), strengthened strict traceability/resume/isolation regression tests (`tests/test_phase1_3_large_process_perf_and_verdict.py`), cache & DWARF/static differential tests (`tests/test_phase1_3c_validation.py`), 5x repeated benchmark + `--compare-revisions` harness (`benchmarks/large_process_profile.py`), and real-product validation procedure (`docs/REAL_PROJECT_VALIDATION_PROCEDURE.md`).
+> - **Locally tested**: `135 passed, 0 failed, 2 skipped, 73 subtests passed`; 5x repeated A–H benchmark (`D`: median 4.473s / p95 4.669s `HEALTHY`; `F`: median 3.286s / p95 4.061s `CONFIRMED_FAULT`); byte-identical binary revision comparison (`e1ccc1e` vs `ddf7e73`, n=3: `D` 21.059s `INCONCLUSIVE` -> 4.375s `HEALTHY` [4.81x], `F` 8.383s -> 3.339s [2.51x]).
+> - **CI verified**: `NOT_EXECUTED_IN_SANDBOX` (`test.yml`, `embedded-matrix.yml`, `gdb92.yml` require push to GitHub Actions).
+> - **Real embedded verified / Blocked**: `BLOCKED` — no real C/C++ product binary, live SSH endpoint, `aarch64-linux-gnu-gcc`, or GDB 9.2 in sandbox -> **CONDITIONAL GO**.
+
 ## 1. Executive Summary
 
 This report delivers a rigorous, source-code-grounded functional gap analysis of the `dynamicState` repository at commit `9a3b684563fc1861acf6d6dd5b73c4fe8e365631`. 

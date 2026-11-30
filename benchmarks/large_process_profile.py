@@ -27,8 +27,9 @@ import time
 from typing import Any, Dict, List, Optional
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if REPO_ROOT not in sys.path:
-    sys.path.insert(0, REPO_ROOT)
+BENCH_IMPORT_ROOT = os.path.abspath(os.environ.get("DYNAMICSTATE_BENCH_ROOT") or REPO_ROOT)
+if BENCH_IMPORT_ROOT not in sys.path:
+    sys.path.insert(0, BENCH_IMPORT_ROOT)
 
 from extractor.expert_diagnostic_engine import ExpertDiagnosticEngine, diagnose
 from extractor.target_adapter import LocalTargetAdapter
@@ -230,6 +231,30 @@ def _runtime_complexity(pid: int) -> Dict[str, Any]:
     return {"rss_kb": rss_kb, "vsize_kb": vsz_kb, "thread_count": threads, "vma_count": vmas}
 
 
+def _percentile(sorted_vals: List[float], p: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    k = (len(sorted_vals) - 1) * (p / 100.0)
+    f = int(k)
+    c = min(f + 1, len(sorted_vals) - 1)
+    if f == c:
+        return sorted_vals[f]
+    return sorted_vals[f] + (sorted_vals[c] - sorted_vals[f]) * (k - f)
+
+
+def _summarize_timings(samples: List[float]) -> Dict[str, float]:
+    s = sorted(float(x) for x in samples)
+    return {
+        "runs": len(s),
+        "min_s": round(s[0], 3) if s else 0.0,
+        "median_s": round(_percentile(s, 50.0), 3),
+        "p95_s": round(_percentile(s, 95.0), 3),
+        "max_s": round(s[-1], 3) if s else 0.0,
+    }
+
+
 def _profile_one_scenario(
     label: str,
     bin_path: str,
@@ -241,6 +266,20 @@ def _profile_one_scenario(
     inject_intermittent_failure: bool = False,
     test_resume: bool = False,
 ) -> Dict[str, Any]:
+    import resource
+    try:
+        from extractor.inspection.threads import get_source_line_cache_stats, reset_source_line_cache
+    except Exception:
+        get_source_line_cache_stats = None  # type: ignore[assignment]
+        reset_source_line_cache = None  # type: ignore[assignment]
+    try:
+        from extractor.dwarf_indexer import DwarfIndexer
+    except Exception:
+        DwarfIndexer = None  # type: ignore[assignment]
+
+    if reset_source_line_cache is not None:
+        reset_source_line_cache()
+
     proc = subprocess.Popen([bin_path, mode, str(n_threads)])
     time.sleep(0.5 if mode != "deadlock" else 0.7)
     try:
@@ -273,18 +312,47 @@ def _profile_one_scenario(
         )
         wall_s = round(time.monotonic() - t0, 3)
         cpu_s = round(time.process_time() - cpu0, 3)
+        peak_rss_kb = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
         d = res.to_dict()
         perf = d.get("performance_metrics") or {}
 
-        # Inspect session for detailed stage & evidence counts
         sess = engine.get_session(d["investigation_id"]) if d.get("investigation_id") else None
         ev_collected = len(sess.collected_evidence) if sess else 0
-        ev_admitted = len(sess.ledger.records) if (sess and sess.ledger) else 0
+        ledger_recs = list(sess.ledger.records) if (sess and sess.ledger) else []
+        ev_admitted = len(ledger_recs)
+        ledger_rec_ids = {
+            getattr(r, "evidence_id", None) or (r.get("evidence_id") if isinstance(r, dict) else None)
+            for r in ledger_recs
+        }
+        ledger_rec_ids.discard(None)
+        collected_ev_ids = {
+            e.get("evidence_id")
+            for e in (sess.collected_evidence if sess else [])
+            if isinstance(e, dict) and e.get("evidence_id")
+        }
+        finding_ev_ids = [
+            eid
+            for f in (d.get("findings") or [])
+            for eid in (f.get("evidence_ids") or [])
+        ]
+        linked_ev_ids = [eid for eid in finding_ev_ids if eid in ledger_rec_ids or eid in collected_ev_ids]
+        unlinked_ev_ids = [eid for eid in finding_ev_ids if eid not in ledger_rec_ids and eid not in collected_ev_ids]
+
         hyps_active = len(sess.active_hypotheses) if sess else 0
         hyps_rejected = len(sess.rejected_hypotheses) if sess else 0
         planned_steps = len(sess.plan.steps) if (sess and sess.plan) else 0
         skipped_steps = sum(1 for s in (sess.plan.steps if (sess and sess.plan) else []) if s.status == "SKIPPED")
         failed_checks = sum(1 for c in (sess.checks if sess else []) if str(getattr(c.status, "value", c.status)) == "ERROR")
+
+        src_cache_stats = get_source_line_cache_stats() if get_source_line_cache_stats is not None else {}
+        dwarf_stats: Dict[str, int] = {}
+        if DwarfIndexer is not None:
+            try:
+                idx = DwarfIndexer.get_index(bin_path)
+                if idx is not None and hasattr(idx, "get_lookup_stats"):
+                    dwarf_stats = idx.get_lookup_stats()
+            except Exception:
+                pass
 
         resume_info = None
         if test_resume and d.get("investigation_id"):
@@ -312,6 +380,7 @@ def _profile_one_scenario(
             "runtime_complexity": rc,
             "wall_s": wall_s,
             "cpu_s": cpu_s,
+            "peak_host_rss_kb": peak_rss_kb,
             "verdict": d.get("verdict"),
             "confidence": d.get("confidence"),
             "stop_reason": d.get("stop_reason"),
@@ -321,6 +390,14 @@ def _profile_one_scenario(
             "failed_checks": failed_checks,
             "evidence_collected": ev_collected,
             "evidence_admitted": ev_admitted,
+            "evidence_linkage": {
+                "findings_count": len(d.get("findings") or []),
+                "finding_evidence_ids": len(finding_ev_ids),
+                "linked_evidence_ids": len(linked_ev_ids),
+                "unlinked_evidence_ids": len(unlinked_ev_ids),
+            },
+            "source_cache_stats": src_cache_stats,
+            "dwarf_lookup_stats": dwarf_stats,
             "hypotheses_active": hyps_active,
             "hypotheses_rejected": hyps_rejected,
             "not_covered_count": len(d.get("not_covered") or []),
@@ -338,54 +415,217 @@ def _profile_one_scenario(
             proc.kill()
 
 
+def _run_suite_against_bins(
+    bins: Dict[str, Dict[str, Any]],
+    tmp_dir: str,
+    *,
+    repeats: int,
+    time_limit_s: float,
+    scenario_filter: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    scenarios = [
+        ("A_small_healthy", bins["small"]["bin_path"], "healthy", 2, None, False, False),
+        ("B_medium_healthy", bins["medium"]["bin_path"], "healthy", 8, None, False, False),
+        ("C_large_100k_base", bins["large"]["bin_path"], "healthy", 4, None, False, False),
+        ("D_large_100k_48threads", bins["large"]["bin_path"], "many_threads", 48, None, False, False),
+        ("E_large_100k_mem_heavy", bins["large"]["bin_path"], "mem_heavy", 4, "memory keeps growing", False, False),
+        ("F_large_100k_known_deadlock", bins["large"]["bin_path"], "deadlock", 4, None, False, False),
+        ("G_large_100k_healthy_baseline", bins["large"]["bin_path"], "healthy", 4, None, False, False),
+        ("H_large_100k_intermittent_fail_resume", bins["large"]["bin_path"], "deadlock", 4, None, True, True),
+    ]
+    if scenario_filter:
+        filt = set(scenario_filter)
+        scenarios = [s for s in scenarios if s[0] in filt or s[0].split("_", 1)[0] in filt]
+
+    aggregated: List[Dict[str, Any]] = []
+    for idx, (label, bp, mode, nt, sym, flaky, do_resume) in enumerate(scenarios):
+        runs: List[Dict[str, Any]] = []
+        for r_i in range(max(1, repeats)):
+            cdir = os.path.join(tmp_dir, f"corpus_{idx}_{label}_r{r_i}")
+            row = _profile_one_scenario(
+                label, bp, mode, nt, sym, cdir,
+                time_limit_s=time_limit_s,
+                inject_intermittent_failure=flaky,
+                test_resume=do_resume,
+            )
+            runs.append(row)
+        wall_stats = _summarize_timings([r["wall_s"] for r in runs])
+        cpu_stats = _summarize_timings([r["cpu_s"] for r in runs])
+        verdicts = [r["verdict"] for r in runs]
+        last = runs[-1]
+        summary_row = {
+            **last,
+            "repeats": len(runs),
+            "wall_stats": wall_stats,
+            "cpu_stats": cpu_stats,
+            "verdicts": verdicts,
+            "peak_host_rss_kb": max(r["peak_host_rss_kb"] for r in runs),
+        }
+        aggregated.append(summary_row)
+        print(
+            f"[bench] {label} (n={len(runs)}): "
+            f"median={wall_stats['median_s']}s p95={wall_stats['p95_s']}s "
+            f"min={wall_stats['min_s']}s max={wall_stats['max_s']}s "
+            f"rss={summary_row['peak_host_rss_kb']}KiB "
+            f"verdict={last['verdict']} checks={last['checks_run']}/{last['planned_steps']} "
+            f"cache_hits={last['source_cache_stats'].get('hits', 0)}/{last['source_cache_stats'].get('misses', 0)} "
+            f"dwarf_lookups={last['dwarf_lookup_stats'].get('code_lookups', 0)}",
+            flush=True,
+        )
+    return aggregated
+
+
+def _compare_two_revisions(
+    rev_a: str,
+    rev_b: str,
+    *,
+    repeats: int,
+    time_limit_s: float,
+    scenario_filter: Optional[List[str]],
+    out_path: Optional[str],
+) -> None:
+    """Run the exact same compiled binaries against two Git revisions via isolated worktrees."""
+    import platform
+    tmp_dir = tempfile.mkdtemp(prefix="ds_phase13_cmp_")
+    wt_a = os.path.join(tmp_dir, "wt_a")
+    wt_b = os.path.join(tmp_dir, "wt_b")
+    bins_dir = os.path.join(tmp_dir, "shared_bins")
+    os.makedirs(bins_dir, exist_ok=True)
+    try:
+        # Build shared binaries ONCE so both revisions inspect byte-identical targets
+        bins_meta: Dict[str, Dict[str, Any]] = {}
+        for key, loc in (("small", 120), ("medium", 15000), ("large", 102000)):
+            src = _generate_cpp_program(bins_dir, f"target_{key}", loc)
+            bin_p = os.path.join(bins_dir, f"target_{key}")
+            meta = _compile_cpp(src, bin_p)
+            meta["bin_path"] = bin_p
+            bins_meta[key] = meta
+            print(f"[shared-build] {key}: {meta['loc']} LOC, {meta['binary_bytes'] / (1024*1024):.1f} MiB", flush=True)
+
+        bins_json = os.path.join(tmp_dir, "shared_bins.json")
+        with open(bins_json, "w", encoding="utf-8") as f:
+            json.dump(bins_meta, f)
+
+        results_by_rev: Dict[str, Any] = {}
+        for tag, rev, wt in (("baseline", rev_a, wt_a), ("candidate", rev_b, wt_b)):
+            subprocess.run(["git", "worktree", "add", "--detach", wt, rev], cwd=REPO_ROOT, check=True, capture_output=True)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, text=True).strip()
+            res_json = os.path.join(tmp_dir, f"res_{tag}.json")
+            env = {
+                **os.environ,
+                "PYTHONPATH": wt,
+                "DYNAMICSTATE_BENCH_ROOT": wt,
+                "DYNAMICSTATE_DWARF_CACHE_DIR": os.path.join(tmp_dir, f"dwarf_cache_{tag}"),
+            }
+            cmd = [
+                sys.executable,
+                os.path.abspath(__file__),
+                "--bins-json", bins_json,
+                "--repeats", str(repeats),
+                "--time-limit", str(time_limit_s),
+                "--out", res_json,
+            ]
+            if scenario_filter:
+                cmd.extend(["--scenarios", *scenario_filter])
+            print(f"\n=== Running {tag} ({rev} -> {sha[:10]}) ===", flush=True)
+            subprocess.run(cmd, cwd=wt, env=env, check=True)
+            results_by_rev[tag] = {"rev": rev, "sha": sha, "data": json.load(open(res_json, "r", encoding="utf-8"))}
+
+        comparison = {
+            "environment": {
+                "platform": platform.platform(),
+                "python": platform.python_version(),
+                "cpu_count": os.cpu_count(),
+                "repeats": repeats,
+                "time_limit_s": time_limit_s,
+                "shared_binaries": {k: {kk: vv for kk, vv in v.items() if kk != "bin_path"} for k, v in bins_meta.items()},
+            },
+            "baseline": results_by_rev["baseline"],
+            "candidate": results_by_rev["candidate"],
+            "deltas": [],
+        }
+        base_map = {s["scenario"]: s for s in results_by_rev["baseline"]["data"]["scenarios"]}
+        cand_map = {s["scenario"]: s for s in results_by_rev["candidate"]["data"]["scenarios"]}
+        for sc in base_map:
+            if sc in cand_map:
+                b_med = base_map[sc]["wall_stats"]["median_s"]
+                c_med = cand_map[sc]["wall_stats"]["median_s"]
+                speedup = round(b_med / c_med, 2) if c_med > 0 else 0.0
+                comparison["deltas"].append({
+                    "scenario": sc,
+                    "baseline_median_s": b_med,
+                    "candidate_median_s": c_med,
+                    "baseline_p95_s": base_map[sc]["wall_stats"]["p95_s"],
+                    "candidate_p95_s": cand_map[sc]["wall_stats"]["p95_s"],
+                    "speedup_x": speedup,
+                    "baseline_verdict": base_map[sc]["verdict"],
+                    "candidate_verdict": cand_map[sc]["verdict"],
+                })
+        if out_path:
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump(comparison, f, indent=2)
+        print("\n=== Revision Comparison Summary ===")
+        for drow in comparison["deltas"]:
+            print(
+                f"  {drow['scenario']}: {drow['baseline_median_s']}s ({drow['baseline_verdict']}) -> "
+                f"{drow['candidate_median_s']}s ({drow['candidate_verdict']}) [{drow['speedup_x']}x]",
+                flush=True,
+            )
+    finally:
+        for wt in (wt_a, wt_b):
+            subprocess.run(["git", "worktree", "remove", "--force", wt], cwd=REPO_ROOT, capture_output=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=str, default=None, help="Optional JSON output path")
     parser.add_argument("--time-limit", type=float, default=20.0)
+    parser.add_argument("--repeats", type=int, default=5, help="Repeated runs per scenario (default: 5)")
+    parser.add_argument("--scenarios", nargs="*", default=None, help="Optional subset of scenario names/letters (e.g. D F)")
+    parser.add_argument("--bins-json", type=str, default=None, help="Reuse prebuilt binaries from JSON manifest")
+    parser.add_argument("--compare-revisions", nargs=2, metavar=("REV_A", "REV_B"), default=None,
+                        help="Compare two Git revisions against identical compiled binaries")
     args = parser.parse_args()
+
+    if args.compare_revisions:
+        _compare_two_revisions(
+            args.compare_revisions[0],
+            args.compare_revisions[1],
+            repeats=args.repeats,
+            time_limit_s=args.time_limit,
+            scenario_filter=args.scenarios,
+            out_path=args.out,
+        )
+        return
 
     tmp_dir = tempfile.mkdtemp(prefix="ds_phase13_bench_")
     try:
-        bins: Dict[str, Dict[str, Any]] = {}
-        for key, loc in (("small", 120), ("medium", 15000), ("large", 102000)):
-            src = _generate_cpp_program(tmp_dir, f"target_{key}", loc)
-            bin_p = os.path.join(tmp_dir, f"target_{key}")
-            meta = _compile_cpp(src, bin_p)
-            meta["bin_path"] = bin_p
-            bins[key] = meta
-            print(f"[build] {key}: {meta['loc']} LOC, {meta['binary_bytes'] / (1024*1024):.1f} MiB, compiled in {meta['compile_s']}s", flush=True)
+        if args.bins_json:
+            bins = json.load(open(args.bins_json, "r", encoding="utf-8"))
+        else:
+            bins = {}
+            for key, loc in (("small", 120), ("medium", 15000), ("large", 102000)):
+                src = _generate_cpp_program(tmp_dir, f"target_{key}", loc)
+                bin_p = os.path.join(tmp_dir, f"target_{key}")
+                meta = _compile_cpp(src, bin_p)
+                meta["bin_path"] = bin_p
+                bins[key] = meta
+                print(f"[build] {key}: {meta['loc']} LOC, {meta['binary_bytes'] / (1024*1024):.1f} MiB, compiled in {meta['compile_s']}s", flush=True)
 
-        scenarios = [
-            ("A_small_healthy", bins["small"]["bin_path"], "healthy", 2, None, False, False),
-            ("B_medium_healthy", bins["medium"]["bin_path"], "healthy", 8, None, False, False),
-            ("C_large_100k_base", bins["large"]["bin_path"], "healthy", 4, None, False, False),
-            ("D_large_100k_48threads", bins["large"]["bin_path"], "many_threads", 48, None, False, False),
-            ("E_large_100k_mem_heavy", bins["large"]["bin_path"], "mem_heavy", 4, "memory keeps growing", False, False),
-            ("F_large_100k_known_deadlock", bins["large"]["bin_path"], "deadlock", 4, None, False, False),
-            ("G_large_100k_healthy_baseline", bins["large"]["bin_path"], "healthy", 4, None, False, False),
-            ("H_large_100k_intermittent_fail_resume", bins["large"]["bin_path"], "deadlock", 4, None, True, True),
-        ]
-
-        results = []
-        for idx, (label, bp, mode, nt, sym, flaky, do_resume) in enumerate(scenarios):
-            cdir = os.path.join(tmp_dir, f"corpus_{idx}_{label}")
-            row = _profile_one_scenario(
-                label, bp, mode, nt, sym, cdir,
-                time_limit_s=args.time_limit,
-                inject_intermittent_failure=flaky,
-                test_resume=do_resume,
-            )
-            results.append(row)
-            print(
-                f"[bench] {label}: wall={row['wall_s']}s cpu={row['cpu_s']}s "
-                f"verdict={row['verdict']} conf={row['confidence']} stop={row['stop_reason']} "
-                f"checks={row['checks_run']}/{row['planned_steps']} skipped={row['skipped_steps']} "
-                f"ev={row['evidence_collected']}/{row['evidence_admitted']} "
-                f"threads={row['runtime_complexity']['thread_count']} vmas={row['runtime_complexity']['vma_count']}",
-                flush=True,
-            )
-
-        payload = {"binaries": {k: {kk: vv for kk, vv in v.items() if kk != "bin_path"} for k, v in bins.items()}, "scenarios": results}
+        results = _run_suite_against_bins(
+            bins, tmp_dir,
+            repeats=args.repeats,
+            time_limit_s=args.time_limit,
+            scenario_filter=args.scenarios,
+        )
+        payload = {
+            "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip(),
+            "repeats": args.repeats,
+            "time_limit_s": args.time_limit,
+            "binaries": {k: {kk: vv for kk, vv in v.items() if kk != "bin_path"} for k, v in bins.items()},
+            "scenarios": results,
+        }
         if args.out:
             with open(args.out, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)

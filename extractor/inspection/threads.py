@@ -177,30 +177,113 @@ def _imp011_thread_summary(res: Optional[Dict[str, Any]], sc_info: Dict[str, Any
     }
 
 
-_SOURCE_FILE_LINE_CACHE: Dict[Tuple[str, int, int], List[str]] = {}
+import collections as _collections
+import threading as _threading
+
+_SOURCE_FILE_LINE_CACHE_LOCK = _threading.Lock()
+# path -> (mtime_ns, file_size, byte_weight, lines)
+_SOURCE_FILE_LINE_CACHE: "collections.OrderedDict[str, Tuple[int, int, int, List[str]]]" = _collections.OrderedDict()
+_SOURCE_FILE_LINE_CACHE_TOTAL_BYTES = 0
 _SOURCE_FILE_LINE_CACHE_MAX_FILES = 64
-_SOURCE_FILE_LINE_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_SOURCE_FILE_LINE_CACHE_MAX_BYTES = 16 * 1024 * 1024        # per-file ceiling
+_SOURCE_FILE_LINE_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024  # total cache memory ceiling
+_SOURCE_FILE_LINE_CACHE_STATS: Dict[str, int] = {
+    "hits": 0,
+    "misses": 0,
+    "evictions": 0,
+    "invalidations": 0,
+    "oversized_bypasses": 0,
+}
+
+
+def get_source_line_cache_stats() -> Dict[str, int]:
+    """Return a thread-safe snapshot of source-line cache usage and hit/miss counters."""
+    with _SOURCE_FILE_LINE_CACHE_LOCK:
+        return {
+            **_SOURCE_FILE_LINE_CACHE_STATS,
+            "cached_files": len(_SOURCE_FILE_LINE_CACHE),
+            "total_bytes": _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES,
+            "max_files": _SOURCE_FILE_LINE_CACHE_MAX_FILES,
+            "max_file_bytes": _SOURCE_FILE_LINE_CACHE_MAX_BYTES,
+            "max_total_bytes": _SOURCE_FILE_LINE_CACHE_MAX_TOTAL_BYTES,
+        }
+
+
+def reset_source_line_cache() -> None:
+    """Clear the source-line cache and reset counters (primarily for tests/benchmarks)."""
+    global _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES
+    with _SOURCE_FILE_LINE_CACHE_LOCK:
+        _SOURCE_FILE_LINE_CACHE.clear()
+        _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES = 0
+        for k in _SOURCE_FILE_LINE_CACHE_STATS:
+            _SOURCE_FILE_LINE_CACHE_STATS[k] = 0
 
 
 def _cached_source_line_text(path: str, line_no: int) -> Optional[str]:
-    """Return stripped line text (max 200 chars) for 1-based ``line_no`` using a bounded mtime-keyed cache."""
+    """Return stripped line text (max 200 chars) for 1-based ``line_no`` using a thread-safe
+    total-byte-bounded LRU cache keyed by path with (mtime_ns, size) invalidation."""
+    global _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES
     if not path or line_no <= 0:
         return None
     st = os.stat(path)
-    key = (path, int(st.st_mtime_ns), int(st.st_size))
-    lines = _SOURCE_FILE_LINE_CACHE.get(key)
-    if lines is None:
-        if st.st_size > _SOURCE_FILE_LINE_CACHE_MAX_BYTES:
-            with open(path, encoding="utf-8", errors="replace") as sf:
-                for n, txt in enumerate(sf, 1):
-                    if n == line_no:
-                        return txt.strip()[:200]
-            return None
+    mtime_ns = int(st.st_mtime_ns)
+    file_size = int(st.st_size)
+
+    with _SOURCE_FILE_LINE_CACHE_LOCK:
+        entry = _SOURCE_FILE_LINE_CACHE.get(path)
+        if entry is not None:
+            if entry[0] == mtime_ns and entry[1] == file_size:
+                _SOURCE_FILE_LINE_CACHE.move_to_end(path)
+                _SOURCE_FILE_LINE_CACHE_STATS["hits"] += 1
+                lines = entry[3]
+                if 1 <= line_no <= len(lines):
+                    return lines[line_no - 1].strip()[:200]
+                return None
+            # File modified on disk: invalidate stale entry immediately
+            _SOURCE_FILE_LINE_CACHE.pop(path, None)
+            _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES = max(0, _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES - entry[2])
+            _SOURCE_FILE_LINE_CACHE_STATS["invalidations"] += 1
+        _SOURCE_FILE_LINE_CACHE_STATS["misses"] += 1
+        max_file_b = int(_SOURCE_FILE_LINE_CACHE_MAX_BYTES)
+        max_total_b = int(_SOURCE_FILE_LINE_CACHE_MAX_TOTAL_BYTES)
+        max_files = int(_SOURCE_FILE_LINE_CACHE_MAX_FILES)
+
+    # Oversized files (exceeding per-file or total cache ceiling) are streamed directly without caching
+    if file_size > max_file_b or file_size > max_total_b or max_files <= 0 or max_total_b <= 0:
+        with _SOURCE_FILE_LINE_CACHE_LOCK:
+            _SOURCE_FILE_LINE_CACHE_STATS["oversized_bypasses"] += 1
         with open(path, encoding="utf-8", errors="replace") as sf:
-            lines = sf.read().splitlines()
-        if len(_SOURCE_FILE_LINE_CACHE) >= _SOURCE_FILE_LINE_CACHE_MAX_FILES:
-            _SOURCE_FILE_LINE_CACHE.pop(next(iter(_SOURCE_FILE_LINE_CACHE)))
-        _SOURCE_FILE_LINE_CACHE[key] = lines
+            for n, txt in enumerate(sf, 1):
+                if n == line_no:
+                    return txt.strip()[:200]
+        return None
+
+    with open(path, encoding="utf-8", errors="replace") as sf:
+        raw_text = sf.read()
+    lines = raw_text.splitlines()
+    byte_weight = max(file_size, len(raw_text.encode("utf-8", errors="replace")))
+
+    if byte_weight <= max_total_b:
+        with _SOURCE_FILE_LINE_CACHE_LOCK:
+            # Remove any racing entry inserted for the same path
+            prev = _SOURCE_FILE_LINE_CACHE.pop(path, None)
+            if prev is not None:
+                _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES = max(0, _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES - prev[2])
+            # Evict LRU entries until both file-count and total-byte bounds are satisfied
+            while _SOURCE_FILE_LINE_CACHE and (
+                len(_SOURCE_FILE_LINE_CACHE) >= max_files
+                or (_SOURCE_FILE_LINE_CACHE_TOTAL_BYTES + byte_weight) > max_total_b
+            ):
+                _ev_path, ev_entry = _SOURCE_FILE_LINE_CACHE.popitem(last=False)
+                _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES = max(0, _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES - ev_entry[2])
+                _SOURCE_FILE_LINE_CACHE_STATS["evictions"] += 1
+            if len(_SOURCE_FILE_LINE_CACHE) < max_files and (_SOURCE_FILE_LINE_CACHE_TOTAL_BYTES + byte_weight) <= max_total_b:
+                _SOURCE_FILE_LINE_CACHE[path] = (mtime_ns, file_size, byte_weight, lines)
+                _SOURCE_FILE_LINE_CACHE_TOTAL_BYTES += byte_weight
+    else:
+        with _SOURCE_FILE_LINE_CACHE_LOCK:
+            _SOURCE_FILE_LINE_CACHE_STATS["oversized_bypasses"] += 1
+
     if 1 <= line_no <= len(lines):
         return lines[line_no - 1].strip()[:200]
     return None

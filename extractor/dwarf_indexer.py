@@ -148,56 +148,82 @@ class DwarfIndex:
     def get_type_by_die(self, die_offset: int) -> Optional[DwarfType]:
         return self.types_by_die.get(die_offset)
 
-    def _ensure_subprogram_interval_index(self) -> Tuple[List[int], List[DwarfSubprogram], List[int]]:
-        """Build a sorted low_pc index with prefix max_high_pc for O(log F) PC resolution."""
-        cached = self.__dict__.get("_subp_interval_idx")
+    def _ensure_subprogram_interval_index(self) -> Tuple[List[int], List[Tuple[int, DwarfSubprogram]], List[int]]:
+        """Build a sorted low_pc index with prefix max_high_pc and original order indices
+        for O(log F) PC resolution with exact reference-scan tie-breaking."""
         n_subps = len(self.subprograms)
-        if cached is not None and cached[3] == n_subps:
+        fp = (
+            n_subps,
+            id(self.subprograms[0]) if n_subps else 0,
+            id(self.subprograms[-1]) if n_subps else 0,
+        )
+        cached = self.__dict__.get("_subp_interval_idx")
+        if cached is not None and cached[3] == fp:
             return cached[0], cached[1], cached[2]
-        valid = [s for s in self.subprograms if s.low_pc is not None and s.low_pc > 0]
-        valid.sort(key=lambda s: int(s.low_pc or 0))
+        valid: List[Tuple[int, DwarfSubprogram]] = [
+            (orig_i, s) for orig_i, s in enumerate(self.subprograms) if s.low_pc is not None and s.low_pc > 0
+        ]
+        valid.sort(key=lambda pair: (int(pair[1].low_pc or 0), pair[0]))
         low_pcs: List[int] = []
         max_highs: List[int] = []
         cur_max = 0
-        for s in valid:
+        for _orig_i, s in valid:
             lp = int(s.low_pc or 0)
             hp = int(s.high_pc) if s.high_pc is not None else lp
             if hp > cur_max:
                 cur_max = hp
             low_pcs.append(lp)
             max_highs.append(cur_max)
-        self.__dict__["_subp_interval_idx"] = (low_pcs, valid, max_highs, n_subps)
+        self.__dict__["_subp_interval_idx"] = (low_pcs, valid, max_highs, fp)
+        # Invalidate PC memo cache whenever subprograms list changed
+        self.__dict__["_code_addr_cache"] = {}
         return low_pcs, valid, max_highs
+
+    def get_lookup_stats(self) -> Dict[str, int]:
+        """Return DWARF code-address lookup and cache hit/miss counters for this index."""
+        st = self.__dict__.get("_lookup_stats") or {}
+        return {
+            "code_lookups": int(st.get("code_lookups", 0)),
+            "code_cache_hits": int(st.get("code_cache_hits", 0)),
+            "code_cache_misses": int(st.get("code_cache_misses", 0)),
+        }
 
     def resolve_code_address(self, link_time_pc: int) -> Optional[Dict[str, Any]]:
         """Resolves a link-time instruction/function address to a DWARF subprogram or ELF symbol."""
         if link_time_pc <= 0:
             return None
-        pc_cache = self.__dict__.setdefault("_code_addr_cache", {})
-        if link_time_pc in pc_cache:
-            return pc_cache[link_time_pc]
+        stats = self.__dict__.setdefault("_lookup_stats", {"code_lookups": 0, "code_cache_hits": 0, "code_cache_misses": 0})
+        stats["code_lookups"] += 1
 
         import bisect as _bisect
         low_pcs, sorted_subps, max_highs = self._ensure_subprogram_interval_index()
+        pc_cache = self.__dict__.setdefault("_code_addr_cache", {})
+        if link_time_pc in pc_cache:
+            stats["code_cache_hits"] += 1
+            return pc_cache[link_time_pc]
+        stats["code_cache_misses"] += 1
+
         best_subp = None
         best_span = None
+        best_orig_i: Optional[int] = None
         if low_pcs:
-            pos = _bisect.bisect_right(low_pcs, link_time_pc) - 1
-            while pos >= 0 and max_highs[pos] > link_time_pc:
-                subp = sorted_subps[pos]
-                if subp.low_pc == link_time_pc:
-                    best_subp = subp
-                    best_span = 0
-                    break
-                if subp.high_pc is not None and subp.low_pc <= link_time_pc < subp.high_pc:
-                    span = subp.high_pc - subp.low_pc
-                    if best_span is None or span < best_span:
-                        best_subp = subp
-                        best_span = span
-                pos -= 1
-            # Handle exact low_pc match when high_pc is None (where max_highs[pos] == link_time_pc)
-            if best_subp is None and pos >= 0 and low_pcs[pos] == link_time_pc:
-                best_subp = sorted_subps[pos]
+            # 1. Exact low_pc match (preserving earliest original index, identical to reference linear scan)
+            exact_idx = _bisect.bisect_left(low_pcs, link_time_pc)
+            if exact_idx < len(low_pcs) and low_pcs[exact_idx] == link_time_pc:
+                best_orig_i, best_subp = sorted_subps[exact_idx]
+                best_span = 0
+            else:
+                # 2. Covering interval [low_pc, high_pc) with smallest span; tie-break by earliest original index
+                pos = exact_idx - 1
+                while pos >= 0 and max_highs[pos] > link_time_pc:
+                    orig_i, subp = sorted_subps[pos]
+                    if subp.high_pc is not None and subp.low_pc <= link_time_pc < subp.high_pc:
+                        span = subp.high_pc - subp.low_pc
+                        if best_span is None or span < best_span or (span == best_span and (best_orig_i is None or orig_i < best_orig_i)):
+                            best_subp = subp
+                            best_span = span
+                            best_orig_i = orig_i
+                    pos -= 1
 
         if best_subp is not None and best_subp.low_pc is not None:
             off = link_time_pc - best_subp.low_pc
