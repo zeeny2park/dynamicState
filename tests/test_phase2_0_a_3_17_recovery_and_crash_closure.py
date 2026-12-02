@@ -657,14 +657,12 @@ print('DIFF_EV_REPLAY_BLOCKED')
 
         # Verify prefetch_snapshot() also preserves build_id/elf_type/pt_loads/elf_identity_status in _last_identity_cache
         snap_with_status = dict(snap_payload, elf_identity_status="OK")
-        def _fake_pref_runner(args, timeout, input_bytes=None):
-            return 0, json.dumps(snap_with_status), ""
         ad3 = RemoteSshTargetAdapter(
             host="127.0.0.1", user="root", port=22,
             collector_path="/tmp/dynamicstate-collector",
-            command_runner=_fake_pref_runner,
-            use_daemon=False,
+            command_runner=_fake_runner,
         )
+        ad3._daemon_json = lambda cmd: snap_with_status
         ad3.prefetch_snapshot(4242, force=True)
         id3 = ad3.get_process_identity(4242)
         self.assertEqual(id3["build_id"], fake_bid)
