@@ -5,6 +5,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from extractor.debug_image import BinaryIdentity
 from extractor.inspection.process_maps import calculate_load_bias
 from extractor.target_adapter import RemoteSshTargetAdapter
 
@@ -413,6 +414,165 @@ class TestRemoteElfIdentityCacheIntegrity(unittest.TestCase):
         self.assertEqual(s2.get("exe"), "/opt/v2")
         self.assertNotIn("/opt/v1", str(s2.get("maps") or ""))
 
+
+    def test_07_missing_or_malformed_identity_fields_fail_closed_without_stale_reuse(self):
+        """Missing/malformed start_time, boot_id, executable, or exe_fp on a new snapshot must NOT reuse stale ELF cache."""
+        pid = 9290
+        base_valid = {
+            "success": True,
+            "stat": _make_stat(pid, "old_proc", 80001),
+            "exe": "/opt/old_proc",
+            "exe_fp": "801:4096:1700000801",
+            "boot_id": "boot-stable",
+            "machine": "x86_64",
+            "build_id": "1234567890abcdef1234567890abcdef12345678",
+            "elf_type": "ET_DYN",
+            "elf_identity_status": "OK",
+            "pt_loads": [{"p_offset": 0, "p_vaddr": 0, "p_memsz": 4096, "p_filesz": 4096, "p_flags": 5}],
+        }
+
+        # (a) Missing boot_id on subsequent snapshot (e.g. partial/corrupted snapshot after PID reuse)
+        # (b) Missing exe_fp on subsequent snapshot
+        # (c) Missing/malformed start_time on subsequent snapshot -> _last_identity_cache entry invalidated
+        # (d) Missing executable on subsequent snapshot -> _last_identity_cache entry invalidated
+        cases = [
+            ("missing_boot_id", dict(base_valid, boot_id="", build_id=None, elf_type="unknown", pt_loads=[], elf_identity_status="UNAVAILABLE")),
+            ("missing_exe_fp", dict(base_valid, exe_fp="", build_id=None, elf_type="unknown", pt_loads=[], elf_identity_status="UNAVAILABLE")),
+            ("malformed_start_time", dict(base_valid, stat=f"{pid} (new) S not_a_valid_stat_line", build_id=None, elf_type="unknown", pt_loads=[])),
+            ("missing_executable", dict(base_valid, exe="", build_id=None, elf_type="unknown", pt_loads=[])),
+        ]
+
+        for name, bad_snap in cases:
+            with self.subTest(case=name):
+                seq = [dict(base_valid), dict(bad_snap)]
+                idx = {"i": 0}
+
+                def fake_daemon(cmd: str):
+                    if cmd.startswith("SNAPSHOT "):
+                        r = seq[min(idx["i"], len(seq) - 1)]
+                        idx["i"] += 1
+                        return dict(r)
+                    return None
+
+                ad = self._make_adapter(daemon_handler=fake_daemon)
+                ad.prefetch_snapshot(pid, force=True)
+                id1 = ad.get_process_identity(pid, force=False)
+                self.assertEqual(id1["build_id"], "1234567890abcdef1234567890abcdef12345678")
+                ad._maps_micro_cache[pid] = (999999999.0, [{"stale": True}])
+
+                ad.prefetch_snapshot(pid, force=True)
+                # Micro-cache must be invalidated on unverified identity
+                self.assertNotIn(pid, ad._maps_micro_cache)
+                cached = ad._last_identity_cache.get(pid)
+                if name in ("malformed_start_time", "missing_executable"):
+                    # Fail-closed: cannot cache incomplete identity without valid start_time/exe
+                    self.assertIsNone(cached)
+                else:
+                    # Stale build_id/elf_type/pt_loads from old_proc MUST NOT survive
+                    self.assertIsNotNone(cached)
+                    self.assertIsNone(cached[1].get("build_id"))
+                    self.assertEqual(cached[1].get("elf_type"), "unknown")
+                    self.assertEqual(cached[1].get("pt_loads"), [])
+
+    def test_08_invalid_elf_companion_build_id_match_vs_mismatch(self):
+        """INVALID_ELF runtime may only trust companion PT_LOAD when Build ID matches; mismatch/missing stays ambiguous."""
+        mappings = [
+            {"start_int": 0x555555554000, "end_int": 0x555555555000, "offset_int": 0, "is_executable": True, "pathname": "/opt/app"},
+        ]
+        companion = BinaryIdentity(
+            path="/debug/app.debug",
+            elf_class="ELF64",
+            architecture="x86_64",
+            endianness="little",
+            build_id="aabbccddeeff00112233445566778899aabbccdd",
+            elf_type="ET_DYN",
+            pt_loads=[{"p_offset": 0, "p_vaddr": 0, "p_memsz": 4096, "p_filesz": 4096, "p_flags": 5}],
+        )
+
+        # Case 1: INVALID_ELF + matching Build ID -> companion metadata verified and used
+        rt_match = {
+            "executable": "/opt/app",
+            "architecture": "x86_64",
+            "elf_type": "unknown",
+            "elf_identity_status": "INVALID_ELF",
+            "build_id": "AABBCCDDEEFF00112233445566778899AABBCCDD",
+            "pt_loads": [],
+        }
+        res_match = calculate_load_bias(companion, rt_match, mappings)
+        self.assertFalse(res_match["is_ambiguous"])
+        self.assertEqual(res_match["load_bias"], 0x555555554000)
+
+        # Case 2: INVALID_ELF + mismatched Build ID -> refused (ambiguous)
+        rt_mismatch = dict(rt_match, build_id="0000111122223333444455556666777788889999")
+        res_mismatch = calculate_load_bias(companion, rt_mismatch, mappings)
+        self.assertTrue(res_mismatch["is_ambiguous"])
+        self.assertEqual(res_mismatch["verified_segments"], 0)
+        self.assertIn("Build ID mismatch", res_mismatch["ambiguity_reason"])
+
+        # Case 3: INVALID_ELF + missing runtime Build ID -> refused (ambiguous)
+        rt_nobid = dict(rt_match, build_id=None)
+        res_nobid = calculate_load_bias(companion, rt_nobid, mappings)
+        self.assertTrue(res_nobid["is_ambiguous"])
+        self.assertEqual(res_nobid["verified_segments"], 0)
+
+    def test_09_pt_load_truncation_companion_verification_and_non_stripped_same_version(self):
+        """Truncated runtime PT_LOAD allows verified companion substitution, rejects mismatch/unverified,
+        and preserves normal same-version non-stripped companion behavior without Build ID."""
+        mappings = [
+            {"start_int": 0x7f0000000000, "end_int": 0x7f0000002000, "offset_int": 0, "is_executable": True, "pathname": "/opt/svc"},
+        ]
+        comp_with_bid = BinaryIdentity(
+            path="/debug/svc.debug",
+            elf_class="ELF64",
+            architecture="x86_64",
+            endianness="little",
+            build_id="deadbeef11223344556677889900aabbccddeeff",
+            elf_type="ET_DYN",
+            pt_loads=[{"p_offset": 0, "p_vaddr": 0, "p_memsz": 8192, "p_filesz": 8192, "p_flags": 5}],
+        )
+        rt_trunc = {
+            "executable": "/opt/svc",
+            "architecture": "x86_64",
+            "elf_type": "ET_DYN",
+            "elf_identity_status": "OK",
+            "build_id": "deadbeef11223344556677889900aabbccddeeff",
+            "pt_loads": [{"p_offset": 0, "p_vaddr": 0, "p_memsz": 4096, "p_filesz": 4096, "p_flags": 5}],
+            "pt_loads_truncated": True,
+            "pt_loads_scanned": 32,
+            "pt_loads_total": 48,
+        }
+
+        # Matching Build ID -> safe companion substitution
+        res_ok = calculate_load_bias(comp_with_bid, rt_trunc, mappings)
+        self.assertFalse(res_ok["is_ambiguous"])
+        self.assertEqual(res_ok["load_bias"], 0x7f0000000000)
+
+        # Mismatched Build ID -> refused
+        rt_trunc_bad = dict(rt_trunc, build_id="1111111111111111111111111111111111111111")
+        res_bad = calculate_load_bias(comp_with_bid, rt_trunc_bad, mappings)
+        self.assertTrue(res_bad["is_ambiguous"])
+        self.assertEqual(res_bad["verified_segments"], 0)
+
+        # Missing Build ID on both sides when truncated -> refused (cannot verify companion)
+        comp_no_bid = BinaryIdentity(
+            path="/opt/svc",
+            elf_class="ELF64",
+            architecture="x86_64",
+            endianness="little",
+            build_id=None,
+            elf_type="ET_DYN",
+            pt_loads=[{"p_offset": 0, "p_vaddr": 0, "p_memsz": 8192, "p_filesz": 8192, "p_flags": 5}],
+        )
+        rt_trunc_no_bid = dict(rt_trunc, build_id=None)
+        res_unver = calculate_load_bias(comp_no_bid, rt_trunc_no_bid, mappings)
+        self.assertTrue(res_unver["is_ambiguous"])
+        self.assertEqual(res_unver["verified_segments"], 0)
+
+        # Normal same-version non-stripped companion (intact runtime ELF, no GNU Build ID) -> continues to work
+        rt_intact_no_bid = dict(rt_trunc, build_id=None, pt_loads_truncated=False)
+        res_same_ver = calculate_load_bias(comp_no_bid, rt_intact_no_bid, mappings)
+        self.assertFalse(res_same_ver["is_ambiguous"])
+        self.assertEqual(res_same_ver["load_bias"], 0x7f0000000000)
 
 if __name__ == "__main__":
     unittest.main()

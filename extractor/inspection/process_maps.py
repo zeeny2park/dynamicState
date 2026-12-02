@@ -35,31 +35,81 @@ def calculate_load_bias(
     rt_status = None
     rt_pt_truncated = False
     rt_phdrs_truncated = False
+    rt_build_id = ""
+    rt_arch = ""
+    rt_identity_verified = False
     if runtime_identity:
         if isinstance(runtime_identity, dict):
             rt_status = runtime_identity.get("elf_identity_status")
             rt_pt_truncated = bool(runtime_identity.get("pt_loads_truncated"))
             rt_phdrs_truncated = bool(runtime_identity.get("phdrs_truncated"))
+            rt_build_id = str(runtime_identity.get("build_id") or "").strip().lower()
+            rt_arch = str(runtime_identity.get("architecture") or "").strip().lower()
+            rt_identity_verified = bool(runtime_identity.get("companion_identity_verified"))
         else:
             rt_status = getattr(runtime_identity, "elf_identity_status", None)
             rt_pt_truncated = bool(getattr(runtime_identity, "pt_loads_truncated", False))
             rt_phdrs_truncated = bool(getattr(runtime_identity, "phdrs_truncated", False))
+            rt_build_id = str(getattr(runtime_identity, "build_id", "") or "").strip().lower()
+            rt_arch = str(getattr(runtime_identity, "architecture", "") or "").strip().lower()
+            rt_identity_verified = bool(getattr(runtime_identity, "companion_identity_verified", False))
 
     has_companion_pt_loads = bool(companion_identity and companion_identity.pt_loads)
-    if not has_companion_pt_loads and rt_status == "INVALID_ELF":
+    comp_build_id = str(getattr(companion_identity, "build_id", "") or "").strip().lower() if companion_identity else ""
+    comp_arch = str(getattr(companion_identity, "architecture", "") or "").strip().lower() if companion_identity else ""
+
+    companion_trusted = False
+    companion_reject_reason: Optional[str] = None
+    if companion_identity is not None:
+        if comp_arch and rt_arch and comp_arch != "unknown" and rt_arch != "unknown" and comp_arch != rt_arch:
+            companion_reject_reason = f"Companion architecture mismatch ({comp_arch} != {rt_arch})"
+        elif comp_build_id and rt_build_id:
+            if comp_build_id == rt_build_id:
+                companion_trusted = True
+            else:
+                companion_reject_reason = f"Companion Build ID mismatch ({comp_build_id} != {rt_build_id})"
+        elif comp_build_id or rt_build_id:
+            companion_reject_reason = "Companion/runtime Build ID missing on one side; identity cannot be verified"
+        elif rt_identity_verified:
+            companion_trusted = True
+        elif rt_status == "INVALID_ELF" or rt_pt_truncated or rt_phdrs_truncated:
+            companion_reject_reason = "Missing Build ID; cannot verify companion identity for invalid or truncated runtime ELF"
+        else:
+            # Same-version non-stripped companion without GNU Build ID when runtime ELF is intact
+            companion_trusted = True
+
+    if rt_status == "INVALID_ELF":
+        if not (has_companion_pt_loads and companion_trusted):
+            reason = (
+                f"Runtime ELF identity is INVALID_ELF and companion metadata is untrusted: {companion_reject_reason}"
+                if companion_reject_reason
+                else "Runtime ELF identity is INVALID_ELF; refusing untrusted ELF load-bias calculation"
+            )
+            return {
+                "load_bias": 0,
+                "load_bias_hex": "0x0",
+                "is_dyn": True,
+                "is_ambiguous": True,
+                "ambiguity_reason": reason,
+                "verified_segments": 0,
+                "elf_identity_status": "INVALID_ELF",
+                "companion_identity_verified": False,
+            }
+
+    if companion_identity is not None and companion_reject_reason and (comp_build_id and rt_build_id):
         return {
             "load_bias": 0,
             "load_bias_hex": "0x0",
             "is_dyn": True,
             "is_ambiguous": True,
-            "ambiguity_reason": "Runtime ELF identity is INVALID_ELF; refusing untrusted ELF load-bias calculation",
+            "ambiguity_reason": companion_reject_reason,
             "verified_segments": 0,
-            "elf_identity_status": "INVALID_ELF",
+            "companion_identity_verified": False,
         }
 
     is_dyn = False
     elf_type = "unknown"
-    if companion_identity and companion_identity.elf_type:
+    if companion_identity and companion_identity.elf_type and companion_trusted:
         elf_type = companion_identity.elf_type
     elif runtime_identity:
         if isinstance(runtime_identity, dict):
@@ -87,19 +137,25 @@ def calculate_load_bias(
 
     # Extract PT_LOAD segments
     pt_loads: List[Dict[str, Any]] = []
-    if has_companion_pt_loads:
+    if has_companion_pt_loads and companion_trusted:
         pt_loads = companion_identity.pt_loads
     elif runtime_identity:
         if rt_pt_truncated or rt_phdrs_truncated:
+            reason = (
+                f"Runtime ELF PT_LOAD metadata is truncated and companion metadata is untrusted: {companion_reject_reason}"
+                if companion_reject_reason
+                else "Runtime ELF PT_LOAD metadata is truncated; load bias cannot be verified"
+            )
             return {
                 "load_bias": 0,
                 "load_bias_hex": "0x0",
                 "is_dyn": True,
                 "is_ambiguous": True,
-                "ambiguity_reason": "Runtime ELF PT_LOAD metadata is truncated; load bias cannot be verified",
+                "ambiguity_reason": reason,
                 "verified_segments": 0,
                 "pt_loads_truncated": rt_pt_truncated,
                 "phdrs_truncated": rt_phdrs_truncated,
+                "companion_identity_verified": False,
             }
         if isinstance(runtime_identity, dict):
             pt_loads = runtime_identity.get("pt_loads", [])

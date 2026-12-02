@@ -150,11 +150,9 @@ class TestEvidenceValidityAndFreshness(unittest.TestCase):
         assert len(commands) == 2
 
     def test_pid_reuse_detection_fails_closed(self):
-        """Verify that verify_pinned_identity detects changed start_time/boot_id and aborts."""
-        adapter = RemoteSshTargetAdapter(host="10.0.0.1", use_control_master=False)
-
-        # Pin identity for PID 777
-        adapter._pinned_identities[777] = {
+        """Verify that verify_pinned_identity detects changed start_time/boot_id/execve and fails closed
+        for both explicit/cached identity validation and live remote re-probing (force=True)."""
+        pinned = {
             "pid": 777,
             "start_time": "50000",
             "executable": "/usr/bin/daemon",
@@ -163,35 +161,136 @@ class TestEvidenceValidityAndFreshness(unittest.TestCase):
             "process_identity": "777:50000:boot-aaa",
         }
 
-        # Cached identity matches pinned identity
-        adapter._last_identity_cache[777] = (
-            time.monotonic(),
-            {
-                "pid": 777,
-                "start_time": "50000",
-                "executable": "/usr/bin/daemon",
-                "boot_id": "boot-aaa",
-                "exe_fingerprint": "123:456:789",
-                "process_identity": "777:50000:boot-aaa",
-            },
-        )
-        ok, err = adapter.verify_pinned_identity(777)
+        # 1. Explicit / cache-based verification (no live transport round-trip)
+        cache_adapter = RemoteSshTargetAdapter(host="10.0.0.1", use_control_master=False)
+        cache_adapter._pinned_identities[777] = dict(pinned)
+        ok, err = cache_adapter.verify_pinned_identity(777, _current_identity=dict(pinned))
         assert ok is True
         assert err is None
 
-        # Simulate PID reuse: target process died and new process spawned with different start_time
-        adapter._last_identity_cache[777] = (
-            time.monotonic(),
-            {
-                "pid": 777,
-                "start_time": "99999",  # Different start time!
-                "executable": "/usr/bin/daemon",
-                "boot_id": "boot-aaa",
-                "exe_fingerprint": "123:456:789",
-                "process_identity": "777:99999:boot-aaa",
-            },
+        reused_ident = dict(pinned, start_time="99999", process_identity="777:99999:boot-aaa")
+        ok, err = cache_adapter.verify_pinned_identity(777, _current_identity=reused_ident)
+        assert ok is False
+        assert "PID_REUSED" in err
+
+        # Cached recent identity verification via _allow_recent_sec
+        cache_adapter._last_identity_cache[777] = (time.monotonic(), dict(pinned))
+        ok, err = cache_adapter.verify_pinned_identity(777, _allow_recent_sec=60.0)
+        assert ok is True
+        assert err is None
+
+        cache_adapter._last_identity_cache[777] = (time.monotonic(), dict(reused_ident))
+        ok, err = cache_adapter.verify_pinned_identity(777, _allow_recent_sec=60.0)
+        assert ok is False
+        assert "PID_REUSED" in err
+
+        # 2. Live remote identity re-probe (force=True default in verify_pinned_identity)
+        def _stat_line(st: int) -> str:
+            return f"777 (daemon) S " + " ".join(["0"] * 18 + [str(st)] + ["0"] * 5)
+
+        live_state = {
+            "exe": "/usr/bin/daemon",
+            "fp": "123:456:789",
+            "boot": "boot-aaa",
+            "st": 50000,
+        }
+        probe_calls = []
+
+        def mock_live_runner(argv: List[str], timeout: float, **kwargs):
+            probe_calls.append(argv[-1])
+            out = (
+                f"@@EXE\n{live_state['exe']}\n"
+                f"@@STAT\n{_stat_line(live_state['st'])}\n"
+                f"@@BOOT\n{live_state['boot']}\n"
+                f"@@FP\n{live_state['fp']}\n"
+                "@@MACH\nx86_64\n"
+                "@@END\n"
+            )
+            return 0, out, ""
+
+        live_adapter = RemoteSshTargetAdapter(
+            host="10.0.0.1",
+            command_runner=mock_live_runner,
+            use_control_master=False,
+            use_daemon=False,
         )
-        ok, err = adapter.verify_pinned_identity(777)
+        live_adapter._pinned_identities[777] = dict(pinned)
+        live_adapter._ident_seen.add(777)
+
+        ok, err = live_adapter.verify_pinned_identity(777)
+        assert ok is True
+        assert err is None
+        assert len(probe_calls) >= 1
+
+        # Live PID reuse (start_time changes remotely) -> fails closed
+        live_state["st"] = 99999
+        ok, err = live_adapter.verify_pinned_identity(777)
+        assert ok is False
+        assert "PID_REUSED" in err
+
+        # Live execve replacement (same start_time, new exe_fp) -> fails closed
+        live_state["st"] = 50000
+        live_state["fp"] = "999:888:777"
+        ok, err = live_adapter.verify_pinned_identity(777)
+        assert ok is False
+        assert "PID_REUSED" in err
+
+    def test_force_true_bypasses_snapshot_cache_and_verifies_live_identity(self):
+        """get_process_identity(force=True) and verify_pinned_identity() must bypass stale snapshot cache."""
+        def _stat_line(st: int) -> str:
+            return f"778 (svc) S " + " ".join(["0"] * 18 + [str(st)] + ["0"] * 5)
+
+        daemon_calls = []
+
+        def fake_daemon(cmd: str):
+            daemon_calls.append(cmd)
+            if cmd.startswith("SNAPSHOT "):
+                return {
+                    "success": True,
+                    "stat": _stat_line(11111),
+                    "exe": "/opt/svc_v1",
+                    "exe_fp": "10:20:30",
+                    "boot_id": "boot-1",
+                    "machine": "x86_64",
+                    "build_id": "aaaa" * 10,
+                    "elf_type": "ET_DYN",
+                    "elf_identity_status": "OK",
+                    "pt_loads": [{"p_offset": 0, "p_vaddr": 0, "p_memsz": 4096, "p_filesz": 4096, "p_flags": 5}],
+                }
+            if cmd.startswith("IDENT "):
+                return {
+                    "success": True,
+                    "stat": _stat_line(22222),
+                    "exe": "/opt/svc_v2",
+                    "exe_fp": "40:50:60",
+                    "boot_id": "boot-1",
+                    "machine": "x86_64",
+                    "build_id": "bbbb" * 10,
+                    "elf_type": "ET_EXEC",
+                    "elf_identity_status": "OK",
+                    "pt_loads": [{"p_offset": 0, "p_vaddr": 0x400000, "p_memsz": 4096, "p_filesz": 4096, "p_flags": 5}],
+                }
+            return None
+
+        adapter = RemoteSshTargetAdapter(
+            host="10.0.0.1",
+            collector_path="/usr/local/bin/collector",
+            use_control_master=False,
+            use_daemon=True,
+        )
+        adapter._daemon_json = fake_daemon  # type: ignore[method-assign]
+
+        # Populate fresh snapshot cache with v1
+        snap = adapter.prefetch_snapshot(778, force=True)
+        assert snap is not None
+        id1 = adapter.get_process_identity(778, force=False)
+        assert id1["start_time"] == "11111"
+        assert id1["build_id"] == "aaaa" * 10
+        adapter._pinned_identities[778] = dict(id1)
+
+        # verify_pinned_identity() calls get_process_identity(force=True) which must bypass fresh snapshot cache
+        ok, err = adapter.verify_pinned_identity(778)
+        assert any(c.startswith("IDENT ") for c in daemon_calls)
         assert ok is False
         assert "PID_REUSED" in err
 

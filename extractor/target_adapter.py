@@ -3097,7 +3097,76 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
     )
 
     @staticmethod
+    def _is_valid_start_time(st: str) -> bool:
+        s = (st or "").strip()
+        return bool(s) and s.isdigit() and int(s) > 0
+
+    @classmethod
+    def _identity_continuity(
+        cls,
+        prev: Optional[Dict[str, Any]],
+        *,
+        host: str,
+        boot_id: str,
+        pid: int,
+        start_time: str,
+        exe: str,
+        exe_fp: str,
+    ) -> str:
+        """Classify identity continuity against prev: 'NEW', 'SAME', 'CHANGED', or 'UNVERIFIED'.
+
+        Fail-closed rule: missing or malformed identity fields (start_time, boot_id,
+        executable, exe_fingerprint) that were previously established are NEVER treated
+        as proof of identity equality.
+        """
+        if not prev:
+            return "NEW"
+        prev_host = str(prev.get("host") or "").strip()
+        cur_host = str(host or "").strip()
+        if prev_host:
+            if not cur_host:
+                return "UNVERIFIED"
+            if prev_host != cur_host:
+                return "CHANGED"
+        prev_pid = prev.get("pid")
+        if prev_pid is not None and int(prev_pid) != int(pid):
+            return "CHANGED"
+
+        prev_st = str(prev.get("start_time") or "").strip()
+        cur_st = str(start_time or "").strip()
+        if not cls._is_valid_start_time(cur_st):
+            return "UNVERIFIED"
+        if prev_st and prev_st != cur_st:
+            return "CHANGED"
+
+        prev_exe = str(prev.get("executable") or "").strip()
+        cur_exe = str(exe or "").strip()
+        if not cur_exe:
+            return "UNVERIFIED"
+        if prev_exe and prev_exe != cur_exe:
+            return "CHANGED"
+
+        prev_boot = str(prev.get("boot_id") or "").strip()
+        cur_boot = str(boot_id or "").strip()
+        if prev_boot:
+            if not cur_boot:
+                return "UNVERIFIED"
+            if prev_boot != cur_boot:
+                return "CHANGED"
+
+        prev_fp = str(prev.get("exe_fingerprint") or "").strip()
+        cur_fp = str(exe_fp or "").strip()
+        if prev_fp:
+            if not cur_fp:
+                return "UNVERIFIED"
+            if prev_fp != cur_fp:
+                return "CHANGED"
+
+        return "SAME"
+
+    @classmethod
     def _identity_changed(
+        cls,
         prev: Optional[Dict[str, Any]],
         *,
         host: str,
@@ -3107,29 +3176,16 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         exe: str,
         exe_fp: str,
     ) -> bool:
-        """Returns True if process identity tuple (host, boot_id, pid, start_time)
-        or executable image (executable, exe_fingerprint) changed relative to prev."""
-        if not prev:
-            return False
-        prev_host = str(prev.get("host") or "")
-        if prev_host and host and prev_host != host:
-            return True
-        prev_pid = prev.get("pid")
-        if prev_pid is not None and int(prev_pid) != int(pid):
-            return True
-        prev_boot = str(prev.get("boot_id") or "")
-        if prev_boot and boot_id and prev_boot != boot_id:
-            return True
-        prev_st = str(prev.get("start_time") or "")
-        if prev_st and start_time and prev_st != start_time:
-            return True
-        prev_exe = str(prev.get("executable") or "")
-        if prev_exe and exe and prev_exe != exe:
-            return True
-        prev_fp = str(prev.get("exe_fingerprint") or "")
-        if prev_fp and exe_fp and prev_fp != exe_fp:
-            return True
-        return False
+        """Returns True if identity changed OR cannot be verified (fail-closed)."""
+        return cls._identity_continuity(
+            prev,
+            host=host,
+            boot_id=boot_id,
+            pid=pid,
+            start_time=start_time,
+            exe=exe,
+            exe_fp=exe_fp,
+        ) in ("CHANGED", "UNVERIFIED")
 
     def _invalidate_pid_caches(self, pid: int, *, keep_snapshot: bool = False) -> None:
         p = int(pid)
@@ -3271,19 +3327,31 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             if is_fresh and cached_payload is not None:
                 old_st = self._start_time_from_stat(str(cached_payload.get("stat") or ""))
                 new_st = self._start_time_from_stat(str(new_data.get("stat") or ""))
-                old_boot = str(cached_payload.get("boot_id") or "")
-                new_boot = str(new_data.get("boot_id") or "")
-                old_exe = str(cached_payload.get("exe") or "")
-                new_exe = str(new_data.get("exe") or "")
-                old_fp = str(cached_payload.get("exe_fp") or "")
-                new_fp = str(new_data.get("exe_fp") or "")
-                if (
-                    (old_st and new_st and old_st != new_st)
-                    or (old_boot and new_boot and old_boot != new_boot)
-                    or (old_exe and new_exe and old_exe != new_exe)
-                    or (old_fp and new_fp and old_fp != new_fp)
-                ):
+                old_boot = str(cached_payload.get("boot_id") or "").strip()
+                new_boot = str(new_data.get("boot_id") or "").strip()
+                old_exe = str(cached_payload.get("exe") or "").strip()
+                new_exe = str(new_data.get("exe") or "").strip()
+                old_fp = str(cached_payload.get("exe_fp") or "").strip()
+                new_fp = str(new_data.get("exe_fp") or "").strip()
+                prev_shell_ident = {
+                    "host": self.target_host(),
+                    "pid": int(pid),
+                    "start_time": old_st,
+                    "boot_id": old_boot,
+                    "executable": old_exe,
+                    "exe_fingerprint": old_fp,
+                }
+                if self._identity_continuity(
+                    prev_shell_ident,
+                    host=self.target_host(),
+                    boot_id=new_boot,
+                    pid=int(pid),
+                    start_time=new_st,
+                    exe=new_exe,
+                    exe_fp=new_fp,
+                ) != "SAME":
                     shell_identity_changed = True
+                    self._invalidate_pid_caches(int(pid), keep_snapshot=True)
             if is_fresh and cached_payload is not None and not shell_identity_changed:
                 payload = dict(cached_payload)
                 for k, v in new_data.items():
@@ -3309,13 +3377,13 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             self._liveness_cache[int(pid)] = (now, True)
             # Refresh _last_identity_cache from snapshot basic fields to avoid redundant identify_probe round-trips
             snap_stat = str(payload.get("stat") or "")
-            snap_exe = str(payload.get("exe") or "")
-            snap_boot = str(payload.get("boot_id") or "")
-            snap_fp = str(payload.get("exe_fp") or "")
+            snap_exe = str(payload.get("exe") or "").strip()
+            snap_boot = str(payload.get("boot_id") or "").strip()
+            snap_fp = str(payload.get("exe_fp") or "").strip()
             snap_st = self._start_time_from_stat(snap_stat)
-            if snap_st and snap_exe:
-                prev_entry = self._last_identity_cache.get(int(pid))
-                prev_id = prev_entry[1] if prev_entry else None
+            prev_entry = self._last_identity_cache.get(int(pid))
+            prev_id = prev_entry[1] if prev_entry else None
+            if self._is_valid_start_time(snap_st) and snap_exe:
                 changed = self._identity_changed(
                     prev_id,
                     host=self.target_host(),
@@ -3349,6 +3417,9 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                     base_id["architecture"] = str(payload["machine"]).strip()
                 self._apply_elf_metadata(base_id, payload, identity_changed=changed)
                 self._last_identity_cache[int(pid)] = (now, base_id)
+            elif prev_id is not None:
+                # Fail-closed: snapshot could not establish valid start_time/executable -> invalidate stale cache
+                self._invalidate_pid_caches(int(pid), keep_snapshot=True)
         return payload
 
     def _active_snapshot(
