@@ -3423,18 +3423,25 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         snap_fp = str(snap_payload.get("exe_fp") or "")
         snap_st = self._start_time_from_stat(snap_stat)
         snap_bid = str(snap_payload.get("build_id") or "").strip() or None
-        snap_elf_type = "unknown"
-        snap_pt_loads: List[Dict[str, Any]] = []
-        if snap_bid is None and snap_exe:
+        snap_elf_type = str(snap_payload.get("elf_type") or "unknown").strip() or "unknown"
+        raw_pt_loads = snap_payload.get("pt_loads")
+        snap_pt_loads: List[Dict[str, Any]] = (
+            [dict(x) for x in raw_pt_loads if isinstance(x, dict)]
+            if isinstance(raw_pt_loads, list) else []
+        )
+        if snap_exe and (snap_bid is None or snap_elf_type == "unknown" or not snap_pt_loads):
             ent = self._exe_entry(snap_exe, snap_fp, None)
-            if ent is None:
+            if ent is None and snap_bid is None:
                 pr_hdr = self._identity_probe(pid, with_header=True)
                 if pr_hdr and pr_hdr.get("hdr"):
                     ent = self._exe_entry(snap_exe, snap_fp, pr_hdr.get("hdr"))
             if ent is not None:
-                snap_bid = ent.get("build_id") or None
-                snap_elf_type = ent.get("elf_type", "unknown")
-                snap_pt_loads = [dict(x) for x in (ent.get("pt_loads") or [])]
+                if snap_bid is None:
+                    snap_bid = ent.get("build_id") or None
+                if snap_elf_type == "unknown":
+                    snap_elf_type = ent.get("elf_type", "unknown")
+                if not snap_pt_loads:
+                    snap_pt_loads = [dict(x) for x in (ent.get("pt_loads") or [])]
         ident_dict: Dict[str, Any] = {
             "pid": int(pid),
             "executable": snap_exe,

@@ -371,7 +371,65 @@ with patch('os.fsync', side_effect=OSError(5, 'EIO during recovery')):
         self.assertIn("PARTIAL_FAIL_CLEAN", r_pf.stdout)
         self.assertEqual(Path(self.store_path).read_bytes(), before_bytes)
 
-        # Subprocess C: Subsequent recovery commits cleanly; Subprocess D & E recover idempotently
+        # Subprocess C: Crash AFTER os.replace() before directory fsync (os._exit(78))
+        # Durable file on disk MUST already contain the committed attestation, and recovery succeeds idempotently.
+        crash_after_replace_code = f"""
+import json, os
+from unittest.mock import patch
+from extractor.capture_backend import DurableTrustStore
+from extractor.evidence_ledger import EvidenceLedger
+
+with open({self.ledger_path!r}) as f:
+    data = json.load(f)
+ts = DurableTrustStore({self.store_path!r})
+orig_fsync = os.fsync
+calls = {{"n": 0}}
+def _crash_on_dir_fsync(fd):
+    calls["n"] += 1
+    if calls["n"] == 2:
+        os._exit(78)
+    return orig_fsync(fd)
+
+with patch('os.fsync', side_effect=_crash_on_dir_fsync):
+    EvidenceLedger.from_dict(data, trust_store=ts)
+"""
+        r_after = self._run_subproc(crash_after_replace_code)
+        self.assertEqual(r_after.returncode, 78)
+        on_disk_after_replace = json.loads(Path(self.store_path).read_text(encoding="utf-8"))
+        self.assertIn("att_rc_crash", on_disk_after_replace["used_attestations"])
+        self.assertEqual(on_disk_after_replace["used_attestations"]["att_rc_crash"]["operation_id"], "op_post_rc")
+
+        # Subprocess D: Directory fsync OSError after os.replace -> COMMIT_UNKNOWN propagates fail-closed,
+        # while on-disk store remains intact and committed.
+        dir_fsync_fail_code = f"""
+import json, os
+from unittest.mock import patch
+from extractor.capture_backend import DurableTrustStore, DurableCommitError, DurableCommitOutcome
+from extractor.evidence_ledger import EvidenceLedger
+
+ts = DurableTrustStore({self.store_path!r})
+orig_fsync = os.fsync
+calls = {{"n": 0}}
+def _fail_dir_fsync(fd):
+    calls["n"] += 1
+    if calls["n"] == 2:
+        raise OSError(5, 'EIO dir fsync')
+    return orig_fsync(fd)
+
+with patch('os.fsync', side_effect=_fail_dir_fsync):
+    try:
+        ts.save()
+        raise SystemExit(1)
+    except DurableCommitError as exc:
+        assert exc.outcome == DurableCommitOutcome.COMMIT_UNKNOWN
+        print('DIR_FSYNC_COMMIT_UNKNOWN_OK')
+"""
+        r_df = self._run_subproc(dir_fsync_fail_code)
+        self.assertEqual(r_df.returncode, 0, f"stderr={r_df.stderr}\nstdout={r_df.stdout}")
+        self.assertIn("DIR_FSYNC_COMMIT_UNKNOWN_OK", r_df.stdout)
+        committed_bytes = Path(self.store_path).read_bytes()
+
+        # Subprocesses E/F/G: Repeated same-evidence recovery succeeds idempotently across cold restarts
         recover_code = f"""
 import json
 from extractor.capture_backend import DurableTrustStore
@@ -390,6 +448,30 @@ print('RECOVER_OK')
             r_ok = self._run_subproc(recover_code)
             self.assertEqual(r_ok.returncode, 0, f"Recovery attempt {i+1} failed: {r_ok.stderr}\n{r_ok.stdout}")
             self.assertIn("RECOVER_OK", r_ok.stdout)
+
+        # Subprocess H: Replay of same attestation with DIFFERENT evidence_id fails closed and leaves store unchanged
+        diff_ev_replay_code = f"""
+import json
+from extractor.capture_backend import DurableTrustStore, CausalAttestation, TrustConsumptionStatus
+
+with open({self.ledger_path!r}) as f:
+    data = json.load(f)
+att_dict = data['records'][1]['provenance']['causal_attestation']
+att = CausalAttestation.from_dict(att_dict)
+ts = DurableTrustStore({self.store_path!r})
+res = ts.consume_attestation(
+    attestation=att, evidence_id='ev_forged_different', session_id='sess_rc',
+    expected_pid=5200, expected_process_identity='5200:100:b1',
+    expected_executable_identity='/bin/app:1', expected_build_id='sha1:recovcrash',
+    expected_target_host='localhost', operation_id='op_post_rc',
+)
+assert res.status == TrustConsumptionStatus.REPLAY_CONFLICT, res.status
+print('DIFF_EV_REPLAY_BLOCKED')
+"""
+        r_diff = self._run_subproc(diff_ev_replay_code)
+        self.assertEqual(r_diff.returncode, 0, f"stderr={r_diff.stderr}\nstdout={r_diff.stdout}")
+        self.assertIn("DIFF_EV_REPLAY_BLOCKED", r_diff.stdout)
+        self.assertEqual(Path(self.store_path).read_bytes(), committed_bytes)
 
     def test_04_duplicate_and_conflicting_serialized_records_rejected_without_mutating_trust_store(self):
         """Duplicate evidence_id or conflicting serialized records fail closed and leave TrustStore untouched."""
@@ -515,6 +597,8 @@ print('RECOVER_OK')
             "exe": "/tmp/deadlock",
             "exe_fp": "12345:65536:1700000000",
             "build_id": fake_bid,
+            "elf_type": "ET_DYN",
+            "pt_loads": [{"p_type": 1, "p_offset": 0, "p_vaddr": 0, "p_paddr": 0, "p_filesz": 4096, "p_memsz": 4096, "p_flags": 5, "p_align": 4096}],
             "boot_id": "479d1244-6328-473f-8426-6bf3c56c404d",
             "machine": "aarch64",
             "maps": "",
@@ -544,6 +628,8 @@ print('RECOVER_OK')
         self.assertEqual(bundle["identity"]["build_id"], fake_bid)
         self.assertEqual(ad._pinned_identities[4242]["build_id"], fake_bid)
         self.assertEqual(ad.get_process_identity(4242)["build_id"], fake_bid)
+        self.assertEqual(ad.get_process_identity(4242)["elf_type"], "ET_DYN")
+        self.assertEqual(len(ad.get_process_identity(4242)["pt_loads"]), 1)
 
         # Verify fallback when older collector omits build_id from snapshot JSON
         snap_no_bid = dict(snap_payload)

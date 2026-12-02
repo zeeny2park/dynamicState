@@ -294,6 +294,88 @@ int collector_read_elf_build_id(const char *exe_path, char *build_id_out, size_t
     return -1;
 }
 
+static void put_json_escaped(FILE *out, const char *buf, size_t n);
+
+static void emit_elf_identity_json(FILE *out, const char *exe_path) {
+    char elf_bid[128];
+    if (collector_read_elf_build_id(exe_path, elf_bid, sizeof(elf_bid)) == 0 && elf_bid[0] != '\0') {
+        fputs(",\"build_id\":\"", out);
+        put_json_escaped(out, elf_bid, strlen(elf_bid));
+        fputc('"', out);
+    }
+    int fd = open(exe_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    unsigned char ehdr[64];
+    ssize_t n = pread(fd, ehdr, sizeof(ehdr), 0);
+    if (n >= 52 && memcmp(ehdr, "\x7f\x45\x4c\x46", 4) == 0) {
+        int is_64 = (ehdr[4] == 2);
+        uint16_t e_type = 0;
+        memcpy(&e_type, ehdr + 16, sizeof(e_type));
+        const char *et_str = (e_type == 2) ? "ET_EXEC" : (e_type == 3) ? "ET_DYN" : "unknown";
+        fprintf(out, ",\"elf_type\":\"%s\",\"pt_loads\":[", et_str);
+        int first = 1;
+        int emitted = 0;
+        if (is_64 && n == 64) {
+            uint64_t phoff = 0; uint16_t phentsize = 0, phnum = 0;
+            memcpy(&phoff, ehdr + 32, 8);
+            memcpy(&phentsize, ehdr + 54, 2);
+            memcpy(&phnum, ehdr + 56, 2);
+            if (phentsize >= 56 && phnum > 0 && phnum < 1024) {
+                for (uint16_t i = 0; i < phnum && emitted < 32; i++) {
+                    unsigned char ph[56];
+                    if (pread(fd, ph, sizeof(ph), (off_t)(phoff + (uint64_t)i * phentsize)) != sizeof(ph)) break;
+                    uint32_t p_type = 0, p_flags = 0;
+                    uint64_t p_offset = 0, p_vaddr = 0, p_paddr = 0, p_filesz = 0, p_memsz = 0, p_align = 0;
+                    memcpy(&p_type, ph + 0, 4);
+                    if (p_type != 1) continue; /* PT_LOAD */
+                    memcpy(&p_flags, ph + 4, 4);
+                    memcpy(&p_offset, ph + 8, 8);
+                    memcpy(&p_vaddr, ph + 16, 8);
+                    memcpy(&p_paddr, ph + 24, 8);
+                    memcpy(&p_filesz, ph + 32, 8);
+                    memcpy(&p_memsz, ph + 40, 8);
+                    memcpy(&p_align, ph + 48, 8);
+                    fprintf(out, "%s{\"p_type\":1,\"p_offset\":%llu,\"p_vaddr\":%llu,\"p_paddr\":%llu,\"p_filesz\":%llu,\"p_memsz\":%llu,\"p_flags\":%u,\"p_align\":%llu}",
+                            first ? "" : ",",
+                            (unsigned long long)p_offset, (unsigned long long)p_vaddr,
+                            (unsigned long long)p_paddr, (unsigned long long)p_filesz,
+                            (unsigned long long)p_memsz, (unsigned int)p_flags,
+                            (unsigned long long)p_align);
+                    first = 0;
+                    emitted++;
+                }
+            }
+        } else if (!is_64) {
+            uint32_t phoff = 0; uint16_t phentsize = 0, phnum = 0;
+            memcpy(&phoff, ehdr + 28, 4);
+            memcpy(&phentsize, ehdr + 42, 2);
+            memcpy(&phnum, ehdr + 44, 2);
+            if (phentsize >= 32 && phnum > 0 && phnum < 1024) {
+                for (uint16_t i = 0; i < phnum && emitted < 32; i++) {
+                    unsigned char ph[32];
+                    if (pread(fd, ph, sizeof(ph), (off_t)(phoff + (uint32_t)i * phentsize)) != sizeof(ph)) break;
+                    uint32_t p_type = 0, p_offset = 0, p_vaddr = 0, p_paddr = 0, p_filesz = 0, p_memsz = 0, p_flags = 0, p_align = 0;
+                    memcpy(&p_type, ph + 0, 4);
+                    if (p_type != 1) continue; /* PT_LOAD */
+                    memcpy(&p_offset, ph + 4, 4);
+                    memcpy(&p_vaddr, ph + 8, 4);
+                    memcpy(&p_paddr, ph + 12, 4);
+                    memcpy(&p_filesz, ph + 16, 4);
+                    memcpy(&p_memsz, ph + 20, 4);
+                    memcpy(&p_flags, ph + 24, 4);
+                    memcpy(&p_align, ph + 28, 4);
+                    fprintf(out, "%s{\"p_type\":1,\"p_offset\":%u,\"p_vaddr\":%u,\"p_paddr\":%u,\"p_filesz\":%u,\"p_memsz\":%u,\"p_flags\":%u,\"p_align\":%u}",
+                            first ? "" : ",", p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align);
+                    first = 0;
+                    emitted++;
+                }
+            }
+        }
+        fputc(']', out);
+    }
+    close(fd);
+}
+
 int collector_compare_maps(const parsed_region_t *before, int count_before, const parsed_region_t *after, int count_after) {
     if (!before || !after) return -1;
     if (count_before != count_after) {
@@ -1887,14 +1969,7 @@ int collector_report_ident(pid_t pid, int with_header, void *out_file) {
         fprintf(out, ",\"exe_fp\":\"%llu:%llu:%lld\"", (unsigned long long)st.st_ino,
                 (unsigned long long)st.st_size, (long long)st.st_mtime);
     }
-    {
-        char elf_bid[128];
-        if (collector_read_elf_build_id(path, elf_bid, sizeof(elf_bid)) == 0 && elf_bid[0] != '\0') {
-            fputs(",\"build_id\":\"", out);
-            put_json_escaped(out, elf_bid, strlen(elf_bid));
-            fputc('"', out);
-        }
-    }
+    emit_elf_identity_json(out, path);
     if (slurp_small("/proc/sys/kernel/random/boot_id", raw, sizeof(raw)) > 0) {
         size_t n = strlen(raw);
         while (n > 0 && (raw[n - 1] == '\n' || raw[n - 1] == '\r')) raw[--n] = '\0';
@@ -2068,14 +2143,7 @@ int collector_report_snapshot(pid_t pid, void *out_file) {
         fprintf(out, ",\"exe_fp\":\"%llu:%llu:%lld\"", (unsigned long long)st.st_ino,
                 (unsigned long long)st.st_size, (long long)st.st_mtime);
     }
-    {
-        char elf_bid[128];
-        if (collector_read_elf_build_id(path, elf_bid, sizeof(elf_bid)) == 0 && elf_bid[0] != '\0') {
-            fputs(",\"build_id\":\"", out);
-            put_json_escaped(out, elf_bid, strlen(elf_bid));
-            fputc('"', out);
-        }
-    }
+    emit_elf_identity_json(out, path);
     if (slurp_small("/proc/sys/kernel/random/boot_id", raw, sizeof(raw)) > 0) {
         size_t n = strlen(raw);
         while (n > 0 && (raw[n - 1] == '\n' || raw[n - 1] == '\r')) raw[--n] = '\0';
