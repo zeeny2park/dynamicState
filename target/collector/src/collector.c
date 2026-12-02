@@ -188,6 +188,17 @@ static uint64_t elf_rd64(const unsigned char *p, int is_be) {
     return (uint64_t)elf_rd32(p, 0) | ((uint64_t)elf_rd32(p + 4, 0) << 32);
 }
 
+/* Overflow-safe range check against signed off_t on both 32-bit and 64-bit hosts. */
+static int elf_range_fits_off_t(uint64_t off, uint64_t len) {
+    uint64_t max_off = (sizeof(off_t) >= 8)
+        ? (uint64_t)0x7FFFFFFFFFFFFFFFULL
+        : (uint64_t)0x7FFFFFFFULL;
+    if (off > max_off || len > max_off || off > max_off - len) {
+        return 0;
+    }
+    return 1;
+}
+
 static int elf_parse_header_meta(
     int fd,
     uint64_t *file_size_out,
@@ -223,12 +234,17 @@ static int elf_parse_header_meta(
     uint16_t phentsize = is_64 ? elf_rd16(ehdr + 54, is_be) : elf_rd16(ehdr + 42, is_be);
     uint16_t phnum = is_64 ? elf_rd16(ehdr + 56, is_be) : elf_rd16(ehdr + 44, is_be);
 
+    /* PN_XNUM (0xFFFF) extended program-header numbering is unsupported: fail closed explicitly. */
+    if (phnum == 0xFFFFu) return -1;
+
     if (phnum > 0) {
         uint16_t min_phent = is_64 ? 56 : 32;
         if (phoff == 0 || phentsize < min_phent) return -1;
         if (phoff > file_size) return -1;
         /* Overflow-safe table bounds check: phoff + phnum * phentsize <= file_size */
         if ((uint64_t)phnum > (file_size - phoff) / (uint64_t)phentsize) return -1;
+        uint64_t table_bytes = (uint64_t)phnum * (uint64_t)phentsize;
+        if (!elf_range_fits_off_t(phoff, table_bytes)) return -1;
     }
 
     *file_size_out = file_size;
@@ -257,10 +273,11 @@ int collector_read_elf_build_id(const char *exe_path, char *build_id_out, size_t
     }
 
     uint16_t max_scan = (phnum > 1024) ? 1024 : phnum;
+    size_t ph_sz = is_64 ? 56 : 32;
     for (uint16_t i = 0; i < max_scan; i++) {
         uint64_t entry_off = phoff + (uint64_t)i * (uint64_t)phentsize;
+        if (!elf_range_fits_off_t(entry_off, (uint64_t)ph_sz)) break;
         unsigned char phdr[56];
-        size_t ph_sz = is_64 ? 56 : 32;
         if (pread(fd, phdr, ph_sz, (off_t)entry_off) != (ssize_t)ph_sz) break;
         uint32_t p_type = elf_rd32(phdr, is_be);
         if (p_type != 4) continue; /* PT_NOTE */
@@ -269,6 +286,7 @@ int collector_read_elf_build_id(const char *exe_path, char *build_id_out, size_t
         if (p_filesz == 0 || p_filesz > 65536 || p_offset > file_size || p_filesz > file_size - p_offset) {
             continue;
         }
+        if (!elf_range_fits_off_t(p_offset, p_filesz)) continue;
         unsigned char *notes = (unsigned char *)malloc((size_t)p_filesz);
         if (!notes) continue;
         if (pread(fd, notes, (size_t)p_filesz, (off_t)p_offset) == (ssize_t)p_filesz) {
@@ -330,17 +348,21 @@ void collector_emit_elf_identity_json(FILE *out, const char *exe_path) {
         return;
     }
 
-    /* Parse all PT_LOAD entries into a bounded buffer BEFORE emitting any JSON. */
+    /* Parse and validate all scanned PT_LOAD entries BEFORE emitting any JSON. */
     enum { MAX_PT_LOADS = 32, MAX_PH_SCAN = 1024 };
     elf_pt_load_t loads[MAX_PT_LOADS];
     size_t emitted = 0;
-    size_t total_loads = 0;
-    int truncated = (phnum > MAX_PH_SCAN);
-    uint16_t scan_limit = (phnum > MAX_PH_SCAN) ? MAX_PH_SCAN : phnum;
+    size_t scanned_loads = 0;
+    int phdrs_truncated = (phnum > MAX_PH_SCAN);
+    uint16_t scan_limit = phdrs_truncated ? MAX_PH_SCAN : phnum;
     size_t ph_sz = is_64 ? 56 : 32;
 
     for (uint16_t i = 0; i < scan_limit; i++) {
         uint64_t entry_off = phoff + (uint64_t)i * (uint64_t)phentsize;
+        if (!elf_range_fits_off_t(entry_off, (uint64_t)ph_sz)) {
+            close(fd);
+            return;
+        }
         unsigned char ph[56];
         if (pread(fd, ph, ph_sz, (off_t)entry_off) != (ssize_t)ph_sz) {
             close(fd);
@@ -348,28 +370,53 @@ void collector_emit_elf_identity_json(FILE *out, const char *exe_path) {
         }
         uint32_t p_type = elf_rd32(ph, is_be);
         if (p_type != 1) continue; /* PT_LOAD */
-        total_loads++;
-        if (emitted < MAX_PT_LOADS) {
-            elf_pt_load_t *dst = &loads[emitted++];
-            if (is_64) {
-                dst->p_flags  = elf_rd32(ph + 4, is_be);
-                dst->p_offset = elf_rd64(ph + 8, is_be);
-                dst->p_vaddr  = elf_rd64(ph + 16, is_be);
-                dst->p_paddr  = elf_rd64(ph + 24, is_be);
-                dst->p_filesz = elf_rd64(ph + 32, is_be);
-                dst->p_memsz  = elf_rd64(ph + 40, is_be);
-                dst->p_align  = elf_rd64(ph + 48, is_be);
-            } else {
-                dst->p_offset = (uint64_t)elf_rd32(ph + 4, is_be);
-                dst->p_vaddr  = (uint64_t)elf_rd32(ph + 8, is_be);
-                dst->p_paddr  = (uint64_t)elf_rd32(ph + 12, is_be);
-                dst->p_filesz = (uint64_t)elf_rd32(ph + 16, is_be);
-                dst->p_memsz  = (uint64_t)elf_rd32(ph + 20, is_be);
-                dst->p_flags  = elf_rd32(ph + 24, is_be);
-                dst->p_align  = (uint64_t)elf_rd32(ph + 28, is_be);
-            }
+
+        elf_pt_load_t seg;
+        if (is_64) {
+            seg.p_flags  = elf_rd32(ph + 4, is_be);
+            seg.p_offset = elf_rd64(ph + 8, is_be);
+            seg.p_vaddr  = elf_rd64(ph + 16, is_be);
+            seg.p_paddr  = elf_rd64(ph + 24, is_be);
+            seg.p_filesz = elf_rd64(ph + 32, is_be);
+            seg.p_memsz  = elf_rd64(ph + 40, is_be);
+            seg.p_align  = elf_rd64(ph + 48, is_be);
         } else {
-            truncated = 1;
+            seg.p_offset = (uint64_t)elf_rd32(ph + 4, is_be);
+            seg.p_vaddr  = (uint64_t)elf_rd32(ph + 8, is_be);
+            seg.p_paddr  = (uint64_t)elf_rd32(ph + 12, is_be);
+            seg.p_filesz = (uint64_t)elf_rd32(ph + 16, is_be);
+            seg.p_memsz  = (uint64_t)elf_rd32(ph + 20, is_be);
+            seg.p_flags  = elf_rd32(ph + 24, is_be);
+            seg.p_align  = (uint64_t)elf_rd32(ph + 28, is_be);
+        }
+
+        /* Strict PT_LOAD structural invariants (System V ELF ABI):
+         * 1. p_filesz <= p_memsz
+         * 2. p_offset + p_filesz <= file_size (overflow-safe)
+         * 3. If p_align > 1: p_align must be a power of 2 and (p_offset % p_align) == (p_vaddr % p_align)
+         */
+        if (seg.p_filesz > seg.p_memsz) {
+            close(fd);
+            return;
+        }
+        if (seg.p_filesz > 0 && (seg.p_offset > file_size || seg.p_filesz > file_size - seg.p_offset)) {
+            close(fd);
+            return;
+        }
+        if (seg.p_align > 1) {
+            if ((seg.p_align & (seg.p_align - 1u)) != 0) {
+                close(fd);
+                return;
+            }
+            if (((seg.p_offset ^ seg.p_vaddr) & (seg.p_align - 1u)) != 0) {
+                close(fd);
+                return;
+            }
+        }
+
+        scanned_loads++;
+        if (emitted < MAX_PT_LOADS) {
+            loads[emitted++] = seg;
         }
     }
     close(fd);
@@ -381,9 +428,19 @@ void collector_emit_elf_identity_json(FILE *out, const char *exe_path) {
         fputc('"', out);
     }
 
+    int pt_loads_truncated = phdrs_truncated || (scanned_loads > MAX_PT_LOADS);
     const char *et_str = (e_type == 2) ? "ET_EXEC" : (e_type == 3) ? "ET_DYN" : "unknown";
-    fprintf(out, ",\"elf_type\":\"%s\",\"pt_loads_truncated\":%s,\"pt_loads_total\":%zu,\"pt_loads\":[",
-            et_str, truncated ? "true" : "false", total_loads);
+    fprintf(out, ",\"elf_type\":\"%s\",\"phdrs_truncated\":%s,\"pt_loads_truncated\":%s,\"pt_loads_scanned\":%zu",
+            et_str,
+            phdrs_truncated ? "true" : "false",
+            pt_loads_truncated ? "true" : "false",
+            scanned_loads);
+    if (phdrs_truncated) {
+        fputs(",\"pt_loads_total\":null", out);
+    } else {
+        fprintf(out, ",\"pt_loads_total\":%zu", scanned_loads);
+    }
+    fputs(",\"pt_loads\":[", out);
     for (size_t i = 0; i < emitted; i++) {
         fprintf(out, "%s{\"p_type\":1,\"p_offset\":%llu,\"p_vaddr\":%llu,\"p_paddr\":%llu,\"p_filesz\":%llu,\"p_memsz\":%llu,\"p_flags\":%u,\"p_align\":%llu}",
                 (i == 0) ? "" : ",",

@@ -7,18 +7,27 @@ CFLAGS += -DCOLLECTOR_VERSION=\"$(VERSION)\"
 SRCS = src/collector.c src/main.c src/sha256.c
 OBJS = $(SRCS:.c=.o)
 TARGET = dynamicstate-collector
-TEST_CRYPTO = test_crypto
-TEST_ELF = test_elf
+TEST_BIN_DIR = build/tests
+TEST_CRYPTO = $(TEST_BIN_DIR)/test_crypto
+TEST_ELF = $(TEST_BIN_DIR)/test_elf
 
-all: $(TARGET) $(TEST_CRYPTO) $(TEST_ELF)
+# Operational build only: test binaries are built separately via `make test-bins`
+all: $(TARGET)
+
+test-bins: $(TEST_CRYPTO) $(TEST_ELF)
+test_crypto: $(TEST_CRYPTO)
+test_elf: $(TEST_ELF)
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
-$(TEST_CRYPTO): src/test_crypto.o src/sha256.o
+$(TEST_BIN_DIR):
+	mkdir -p $(TEST_BIN_DIR)
+
+$(TEST_CRYPTO): src/test_crypto.o src/sha256.o | $(TEST_BIN_DIR)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-$(TEST_ELF): src/test_elf.o src/collector.o src/sha256.o
+$(TEST_ELF): src/test_elf.o src/collector.o src/sha256.o | $(TEST_BIN_DIR)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 %.o: %.c
@@ -45,10 +54,11 @@ dist:
 
 clean:
 	rm -f $(foreach a,aarch64 x86_64,dist/$(a)/$(TARGET))
-	rm -f $(OBJS) src/test_crypto.o src/test_elf.o $(TARGET) $(TEST_CRYPTO) $(TEST_ELF)
+	rm -f $(OBJS) src/test_crypto.o src/test_elf.o $(TARGET) test_crypto test_elf
+	rm -rf build
 
 install: $(TARGET)
 	install -d $(DESTDIR)/usr/local/bin
 	install -m 755 $(TARGET) $(DESTDIR)/usr/local/bin/
 
-.PHONY: all clean install dist
+.PHONY: all clean install dist test-bins test_crypto test_elf
