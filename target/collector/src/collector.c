@@ -165,6 +165,82 @@ int collector_get_process_starttime(pid_t pid, uint64_t *starttime_out) {
     return 0;
 }
 
+static uint16_t elf_rd16(const unsigned char *p, int is_be) {
+    if (is_be) {
+        return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+    }
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t elf_rd32(const unsigned char *p, int is_be) {
+    if (is_be) {
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+               ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+    }
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t elf_rd64(const unsigned char *p, int is_be) {
+    if (is_be) {
+        return ((uint64_t)elf_rd32(p, 1) << 32) | (uint64_t)elf_rd32(p + 4, 1);
+    }
+    return (uint64_t)elf_rd32(p, 0) | ((uint64_t)elf_rd32(p + 4, 0) << 32);
+}
+
+static int elf_parse_header_meta(
+    int fd,
+    uint64_t *file_size_out,
+    int *is_64_out,
+    int *is_be_out,
+    uint16_t *e_type_out,
+    uint64_t *phoff_out,
+    uint16_t *phentsize_out,
+    uint16_t *phnum_out
+) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 52) {
+        return -1;
+    }
+    uint64_t file_size = (uint64_t)st.st_size;
+    unsigned char ehdr[64];
+    size_t to_read = (file_size < sizeof(ehdr)) ? (size_t)file_size : sizeof(ehdr);
+    ssize_t n = pread(fd, ehdr, to_read, 0);
+    if (n < 52) return -1;
+    if (memcmp(ehdr, "\x7f\x45\x4c\x46", 4) != 0) return -1;
+
+    unsigned char ei_class = ehdr[4];
+    unsigned char ei_data  = ehdr[5];
+    if (ei_class != 1 && ei_class != 2) return -1; /* Only ELFCLASS32 or ELFCLASS64 */
+    if (ei_data  != 1 && ei_data  != 2) return -1; /* Only ELFDATA2LSB or ELFDATA2MSB */
+
+    int is_64 = (ei_class == 2);
+    int is_be = (ei_data == 2);
+    if (is_64 && (n < 64 || file_size < 64)) return -1;
+
+    uint16_t e_type = elf_rd16(ehdr + 16, is_be);
+    uint64_t phoff = is_64 ? elf_rd64(ehdr + 32, is_be) : (uint64_t)elf_rd32(ehdr + 28, is_be);
+    uint16_t phentsize = is_64 ? elf_rd16(ehdr + 54, is_be) : elf_rd16(ehdr + 42, is_be);
+    uint16_t phnum = is_64 ? elf_rd16(ehdr + 56, is_be) : elf_rd16(ehdr + 44, is_be);
+
+    if (phnum > 0) {
+        uint16_t min_phent = is_64 ? 56 : 32;
+        if (phoff == 0 || phentsize < min_phent) return -1;
+        if (phoff > file_size) return -1;
+        /* Overflow-safe table bounds check: phoff + phnum * phentsize <= file_size */
+        if ((uint64_t)phnum > (file_size - phoff) / (uint64_t)phentsize) return -1;
+    }
+
+    *file_size_out = file_size;
+    *is_64_out = is_64;
+    *is_be_out = is_be;
+    *e_type_out = e_type;
+    *phoff_out = phoff;
+    *phentsize_out = phentsize;
+    *phnum_out = phnum;
+    return 0;
+}
+
 int collector_read_elf_build_id(const char *exe_path, char *build_id_out, size_t max_len) {
     if (!exe_path || !build_id_out || max_len < 2) return -1;
     build_id_out[0] = '\0';
@@ -172,122 +248,57 @@ int collector_read_elf_build_id(const char *exe_path, char *build_id_out, size_t
     int fd = open(exe_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
 
-    unsigned char e_ident[16];
-    if (pread(fd, e_ident, sizeof(e_ident), 0) != sizeof(e_ident)) {
-        close(fd);
-        return -1;
-    }
-    if (memcmp(e_ident, "\x7f\x45\x4c\x46", 4) != 0) {
+    uint64_t file_size = 0, phoff = 0;
+    int is_64 = 0, is_be = 0;
+    uint16_t e_type = 0, phentsize = 0, phnum = 0;
+    if (elf_parse_header_meta(fd, &file_size, &is_64, &is_be, &e_type, &phoff, &phentsize, &phnum) != 0) {
         close(fd);
         return -1;
     }
 
-    int is_64 = (e_ident[4] == 2);
-
-    /* First attempt: Scan PT_NOTE in Program Headers (present even in stripped binaries) */
-    if (is_64) {
-        unsigned char ehdr[64];
-        if (pread(fd, ehdr, sizeof(ehdr), 0) == sizeof(ehdr)) {
-            uint64_t phoff = *(uint64_t *)(ehdr + 32);
-            uint16_t phentsize = *(uint16_t *)(ehdr + 54);
-            uint16_t phnum = *(uint16_t *)(ehdr + 56);
-            if (phentsize >= 56 && phnum > 0 && phnum < 1024) {
-                for (uint16_t i = 0; i < phnum; i++) {
-                    unsigned char phdr[56];
-                    if (pread(fd, phdr, sizeof(phdr), (off_t)(phoff + (uint64_t)i * phentsize)) != sizeof(phdr)) {
-                        break;
-                    }
-                    uint32_t p_type = *(uint32_t *)phdr;
-                    if (p_type == 4) { /* PT_NOTE */
-                        uint64_t p_offset = *(uint64_t *)(phdr + 8);
-                        uint64_t p_filesz = *(uint64_t *)(phdr + 32);
-                        if (p_filesz > 0 && p_filesz <= 65536) {
-                            unsigned char *notes = (unsigned char *)malloc((size_t)p_filesz);
-                            if (notes) {
-                                if (pread(fd, notes, (size_t)p_filesz, (off_t)p_offset) == (ssize_t)p_filesz) {
-                                    size_t no = 0;
-                                    while (no + 12 <= p_filesz) {
-                                        uint32_t namesz = *(uint32_t *)(notes + no);
-                                        uint32_t descsz = *(uint32_t *)(notes + no + 4);
-                                        uint32_t ntype  = *(uint32_t *)(notes + no + 8);
-                                        no += 12;
-                                        size_t pnamesz = (namesz + 3) & ~3;
-                                        size_t pdescsz = (descsz + 3) & ~3;
-                                        if (no + pnamesz + descsz > p_filesz) break;
-                                        if (ntype == 3 && namesz >= 3 && memcmp(notes + no, "GNU", 3) == 0) {
-                                            const unsigned char *desc = notes + no + pnamesz;
-                                            if (descsz * 2 + 1 <= max_len) {
-                                                for (uint32_t b = 0; b < descsz; b++) {
-                                                    sprintf(&build_id_out[b * 2], "%02x", desc[b]);
-                                                }
-                                                build_id_out[descsz * 2] = '\0';
-                                                free(notes);
-                                                close(fd);
-                                                return 0;
-                                            }
-                                        }
-                                        no += pnamesz + pdescsz;
-                                    }
-                                }
-                                free(notes);
-                            }
+    uint16_t max_scan = (phnum > 1024) ? 1024 : phnum;
+    for (uint16_t i = 0; i < max_scan; i++) {
+        uint64_t entry_off = phoff + (uint64_t)i * (uint64_t)phentsize;
+        unsigned char phdr[56];
+        size_t ph_sz = is_64 ? 56 : 32;
+        if (pread(fd, phdr, ph_sz, (off_t)entry_off) != (ssize_t)ph_sz) break;
+        uint32_t p_type = elf_rd32(phdr, is_be);
+        if (p_type != 4) continue; /* PT_NOTE */
+        uint64_t p_offset = is_64 ? elf_rd64(phdr + 8, is_be) : (uint64_t)elf_rd32(phdr + 4, is_be);
+        uint64_t p_filesz = is_64 ? elf_rd64(phdr + 32, is_be) : (uint64_t)elf_rd32(phdr + 16, is_be);
+        if (p_filesz == 0 || p_filesz > 65536 || p_offset > file_size || p_filesz > file_size - p_offset) {
+            continue;
+        }
+        unsigned char *notes = (unsigned char *)malloc((size_t)p_filesz);
+        if (!notes) continue;
+        if (pread(fd, notes, (size_t)p_filesz, (off_t)p_offset) == (ssize_t)p_filesz) {
+            size_t no = 0;
+            while (no + 12 <= (size_t)p_filesz) {
+                uint32_t namesz = elf_rd32(notes + no, is_be);
+                uint32_t descsz = elf_rd32(notes + no + 4, is_be);
+                uint32_t ntype  = elf_rd32(notes + no + 8, is_be);
+                no += 12;
+                if (namesz > (size_t)p_filesz || descsz > (size_t)p_filesz) break;
+                size_t pnamesz = ((size_t)namesz + 3u) & ~3u;
+                size_t pdescsz = ((size_t)descsz + 3u) & ~3u;
+                if (pnamesz > (size_t)p_filesz - no || (size_t)descsz > (size_t)p_filesz - no - pnamesz) break;
+                if (ntype == 3 && namesz >= 3 && memcmp(notes + no, "GNU", 3) == 0) {
+                    const unsigned char *desc = notes + no + pnamesz;
+                    if (descsz > 0 && (size_t)descsz * 2u + 1u <= max_len) {
+                        for (uint32_t b = 0; b < descsz; b++) {
+                            sprintf(&build_id_out[b * 2], "%02x", desc[b]);
                         }
+                        build_id_out[descsz * 2] = '\0';
+                        free(notes);
+                        close(fd);
+                        return 0;
                     }
                 }
+                if (pdescsz > (size_t)p_filesz - no - pnamesz) break;
+                no += pnamesz + pdescsz;
             }
         }
-    } else {
-        /* 32-bit ELF */
-        unsigned char ehdr[52];
-        if (pread(fd, ehdr, sizeof(ehdr), 0) == sizeof(ehdr)) {
-            uint32_t phoff = *(uint32_t *)(ehdr + 28);
-            uint16_t phentsize = *(uint16_t *)(ehdr + 42);
-            uint16_t phnum = *(uint16_t *)(ehdr + 44);
-            if (phentsize >= 32 && phnum > 0 && phnum < 1024) {
-                for (uint16_t i = 0; i < phnum; i++) {
-                    unsigned char phdr[32];
-                    if (pread(fd, phdr, sizeof(phdr), (off_t)(phoff + (uint32_t)i * phentsize)) != sizeof(phdr)) {
-                        break;
-                    }
-                    uint32_t p_type = *(uint32_t *)phdr;
-                    if (p_type == 4) { /* PT_NOTE */
-                        uint32_t p_offset = *(uint32_t *)(phdr + 4);
-                        uint32_t p_filesz = *(uint32_t *)(phdr + 16);
-                        if (p_filesz > 0 && p_filesz <= 65536) {
-                            unsigned char *notes = (unsigned char *)malloc((size_t)p_filesz);
-                            if (notes) {
-                                if (pread(fd, notes, (size_t)p_filesz, (off_t)p_offset) == (ssize_t)p_filesz) {
-                                    size_t no = 0;
-                                    while (no + 12 <= p_filesz) {
-                                        uint32_t namesz = *(uint32_t *)(notes + no);
-                                        uint32_t descsz = *(uint32_t *)(notes + no + 4);
-                                        uint32_t ntype  = *(uint32_t *)(notes + no + 8);
-                                        no += 12;
-                                        size_t pnamesz = (namesz + 3) & ~3;
-                                        size_t pdescsz = (descsz + 3) & ~3;
-                                        if (no + pnamesz + descsz > p_filesz) break;
-                                        if (ntype == 3 && namesz >= 3 && memcmp(notes + no, "GNU", 3) == 0) {
-                                            const unsigned char *desc = notes + no + pnamesz;
-                                            if (descsz * 2 + 1 <= max_len) {
-                                                for (uint32_t b = 0; b < descsz; b++) {
-                                                    sprintf(&build_id_out[b * 2], "%02x", desc[b]);
-                                                }
-                                                build_id_out[descsz * 2] = '\0';
-                                                free(notes);
-                                                close(fd);
-                                                return 0;
-                                            }
-                                        }
-                                        no += pnamesz + pdescsz;
-                                    }
-                                }
-                                free(notes);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        free(notes);
     }
 
     close(fd);
@@ -296,84 +307,95 @@ int collector_read_elf_build_id(const char *exe_path, char *build_id_out, size_t
 
 static void put_json_escaped(FILE *out, const char *buf, size_t n);
 
-static void emit_elf_identity_json(FILE *out, const char *exe_path) {
+typedef struct {
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint32_t p_flags;
+    uint64_t p_align;
+} elf_pt_load_t;
+
+void collector_emit_elf_identity_json(FILE *out, const char *exe_path) {
+    if (!out || !exe_path || !exe_path[0]) return;
+    int fd = open(exe_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+
+    uint64_t file_size = 0, phoff = 0;
+    int is_64 = 0, is_be = 0;
+    uint16_t e_type = 0, phentsize = 0, phnum = 0;
+    if (elf_parse_header_meta(fd, &file_size, &is_64, &is_be, &e_type, &phoff, &phentsize, &phnum) != 0) {
+        close(fd);
+        return;
+    }
+
+    /* Parse all PT_LOAD entries into a bounded buffer BEFORE emitting any JSON. */
+    enum { MAX_PT_LOADS = 32, MAX_PH_SCAN = 1024 };
+    elf_pt_load_t loads[MAX_PT_LOADS];
+    size_t emitted = 0;
+    size_t total_loads = 0;
+    int truncated = (phnum > MAX_PH_SCAN);
+    uint16_t scan_limit = (phnum > MAX_PH_SCAN) ? MAX_PH_SCAN : phnum;
+    size_t ph_sz = is_64 ? 56 : 32;
+
+    for (uint16_t i = 0; i < scan_limit; i++) {
+        uint64_t entry_off = phoff + (uint64_t)i * (uint64_t)phentsize;
+        unsigned char ph[56];
+        if (pread(fd, ph, ph_sz, (off_t)entry_off) != (ssize_t)ph_sz) {
+            close(fd);
+            return; /* Truncated or unreadable program header: fail closed with no partial JSON */
+        }
+        uint32_t p_type = elf_rd32(ph, is_be);
+        if (p_type != 1) continue; /* PT_LOAD */
+        total_loads++;
+        if (emitted < MAX_PT_LOADS) {
+            elf_pt_load_t *dst = &loads[emitted++];
+            if (is_64) {
+                dst->p_flags  = elf_rd32(ph + 4, is_be);
+                dst->p_offset = elf_rd64(ph + 8, is_be);
+                dst->p_vaddr  = elf_rd64(ph + 16, is_be);
+                dst->p_paddr  = elf_rd64(ph + 24, is_be);
+                dst->p_filesz = elf_rd64(ph + 32, is_be);
+                dst->p_memsz  = elf_rd64(ph + 40, is_be);
+                dst->p_align  = elf_rd64(ph + 48, is_be);
+            } else {
+                dst->p_offset = (uint64_t)elf_rd32(ph + 4, is_be);
+                dst->p_vaddr  = (uint64_t)elf_rd32(ph + 8, is_be);
+                dst->p_paddr  = (uint64_t)elf_rd32(ph + 12, is_be);
+                dst->p_filesz = (uint64_t)elf_rd32(ph + 16, is_be);
+                dst->p_memsz  = (uint64_t)elf_rd32(ph + 20, is_be);
+                dst->p_flags  = elf_rd32(ph + 24, is_be);
+                dst->p_align  = (uint64_t)elf_rd32(ph + 28, is_be);
+            }
+        } else {
+            truncated = 1;
+        }
+    }
+    close(fd);
+
     char elf_bid[128];
     if (collector_read_elf_build_id(exe_path, elf_bid, sizeof(elf_bid)) == 0 && elf_bid[0] != '\0') {
         fputs(",\"build_id\":\"", out);
         put_json_escaped(out, elf_bid, strlen(elf_bid));
         fputc('"', out);
     }
-    int fd = open(exe_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    unsigned char ehdr[64];
-    ssize_t n = pread(fd, ehdr, sizeof(ehdr), 0);
-    if (n >= 52 && memcmp(ehdr, "\x7f\x45\x4c\x46", 4) == 0) {
-        int is_64 = (ehdr[4] == 2);
-        uint16_t e_type = 0;
-        memcpy(&e_type, ehdr + 16, sizeof(e_type));
-        const char *et_str = (e_type == 2) ? "ET_EXEC" : (e_type == 3) ? "ET_DYN" : "unknown";
-        fprintf(out, ",\"elf_type\":\"%s\",\"pt_loads\":[", et_str);
-        int first = 1;
-        int emitted = 0;
-        if (is_64 && n == 64) {
-            uint64_t phoff = 0; uint16_t phentsize = 0, phnum = 0;
-            memcpy(&phoff, ehdr + 32, 8);
-            memcpy(&phentsize, ehdr + 54, 2);
-            memcpy(&phnum, ehdr + 56, 2);
-            if (phentsize >= 56 && phnum > 0 && phnum < 1024) {
-                for (uint16_t i = 0; i < phnum && emitted < 32; i++) {
-                    unsigned char ph[56];
-                    if (pread(fd, ph, sizeof(ph), (off_t)(phoff + (uint64_t)i * phentsize)) != sizeof(ph)) break;
-                    uint32_t p_type = 0, p_flags = 0;
-                    uint64_t p_offset = 0, p_vaddr = 0, p_paddr = 0, p_filesz = 0, p_memsz = 0, p_align = 0;
-                    memcpy(&p_type, ph + 0, 4);
-                    if (p_type != 1) continue; /* PT_LOAD */
-                    memcpy(&p_flags, ph + 4, 4);
-                    memcpy(&p_offset, ph + 8, 8);
-                    memcpy(&p_vaddr, ph + 16, 8);
-                    memcpy(&p_paddr, ph + 24, 8);
-                    memcpy(&p_filesz, ph + 32, 8);
-                    memcpy(&p_memsz, ph + 40, 8);
-                    memcpy(&p_align, ph + 48, 8);
-                    fprintf(out, "%s{\"p_type\":1,\"p_offset\":%llu,\"p_vaddr\":%llu,\"p_paddr\":%llu,\"p_filesz\":%llu,\"p_memsz\":%llu,\"p_flags\":%u,\"p_align\":%llu}",
-                            first ? "" : ",",
-                            (unsigned long long)p_offset, (unsigned long long)p_vaddr,
-                            (unsigned long long)p_paddr, (unsigned long long)p_filesz,
-                            (unsigned long long)p_memsz, (unsigned int)p_flags,
-                            (unsigned long long)p_align);
-                    first = 0;
-                    emitted++;
-                }
-            }
-        } else if (!is_64) {
-            uint32_t phoff = 0; uint16_t phentsize = 0, phnum = 0;
-            memcpy(&phoff, ehdr + 28, 4);
-            memcpy(&phentsize, ehdr + 42, 2);
-            memcpy(&phnum, ehdr + 44, 2);
-            if (phentsize >= 32 && phnum > 0 && phnum < 1024) {
-                for (uint16_t i = 0; i < phnum && emitted < 32; i++) {
-                    unsigned char ph[32];
-                    if (pread(fd, ph, sizeof(ph), (off_t)(phoff + (uint32_t)i * phentsize)) != sizeof(ph)) break;
-                    uint32_t p_type = 0, p_offset = 0, p_vaddr = 0, p_paddr = 0, p_filesz = 0, p_memsz = 0, p_flags = 0, p_align = 0;
-                    memcpy(&p_type, ph + 0, 4);
-                    if (p_type != 1) continue; /* PT_LOAD */
-                    memcpy(&p_offset, ph + 4, 4);
-                    memcpy(&p_vaddr, ph + 8, 4);
-                    memcpy(&p_paddr, ph + 12, 4);
-                    memcpy(&p_filesz, ph + 16, 4);
-                    memcpy(&p_memsz, ph + 20, 4);
-                    memcpy(&p_flags, ph + 24, 4);
-                    memcpy(&p_align, ph + 28, 4);
-                    fprintf(out, "%s{\"p_type\":1,\"p_offset\":%u,\"p_vaddr\":%u,\"p_paddr\":%u,\"p_filesz\":%u,\"p_memsz\":%u,\"p_flags\":%u,\"p_align\":%u}",
-                            first ? "" : ",", p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align);
-                    first = 0;
-                    emitted++;
-                }
-            }
-        }
-        fputc(']', out);
+
+    const char *et_str = (e_type == 2) ? "ET_EXEC" : (e_type == 3) ? "ET_DYN" : "unknown";
+    fprintf(out, ",\"elf_type\":\"%s\",\"pt_loads_truncated\":%s,\"pt_loads_total\":%zu,\"pt_loads\":[",
+            et_str, truncated ? "true" : "false", total_loads);
+    for (size_t i = 0; i < emitted; i++) {
+        fprintf(out, "%s{\"p_type\":1,\"p_offset\":%llu,\"p_vaddr\":%llu,\"p_paddr\":%llu,\"p_filesz\":%llu,\"p_memsz\":%llu,\"p_flags\":%u,\"p_align\":%llu}",
+                (i == 0) ? "" : ",",
+                (unsigned long long)loads[i].p_offset,
+                (unsigned long long)loads[i].p_vaddr,
+                (unsigned long long)loads[i].p_paddr,
+                (unsigned long long)loads[i].p_filesz,
+                (unsigned long long)loads[i].p_memsz,
+                (unsigned int)loads[i].p_flags,
+                (unsigned long long)loads[i].p_align);
     }
-    close(fd);
+    fputc(']', out);
 }
 
 int collector_compare_maps(const parsed_region_t *before, int count_before, const parsed_region_t *after, int count_after) {
@@ -1969,7 +1991,7 @@ int collector_report_ident(pid_t pid, int with_header, void *out_file) {
         fprintf(out, ",\"exe_fp\":\"%llu:%llu:%lld\"", (unsigned long long)st.st_ino,
                 (unsigned long long)st.st_size, (long long)st.st_mtime);
     }
-    emit_elf_identity_json(out, path);
+    collector_emit_elf_identity_json(out, path);
     if (slurp_small("/proc/sys/kernel/random/boot_id", raw, sizeof(raw)) > 0) {
         size_t n = strlen(raw);
         while (n > 0 && (raw[n - 1] == '\n' || raw[n - 1] == '\r')) raw[--n] = '\0';
@@ -2143,7 +2165,7 @@ int collector_report_snapshot(pid_t pid, void *out_file) {
         fprintf(out, ",\"exe_fp\":\"%llu:%llu:%lld\"", (unsigned long long)st.st_ino,
                 (unsigned long long)st.st_size, (long long)st.st_mtime);
     }
-    emit_elf_identity_json(out, path);
+    collector_emit_elf_identity_json(out, path);
     if (slurp_small("/proc/sys/kernel/random/boot_id", raw, sizeof(raw)) > 0) {
         size_t n = strlen(raw);
         while (n > 0 && (raw[n - 1] == '\n' || raw[n - 1] == '\r')) raw[--n] = '\0';

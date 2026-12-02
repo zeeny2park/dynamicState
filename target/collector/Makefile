@@ -8,13 +8,17 @@ SRCS = src/collector.c src/main.c src/sha256.c
 OBJS = $(SRCS:.c=.o)
 TARGET = dynamicstate-collector
 TEST_CRYPTO = test_crypto
+TEST_ELF = test_elf
 
-all: $(TARGET) $(TEST_CRYPTO)
+all: $(TARGET) $(TEST_CRYPTO) $(TEST_ELF)
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
 $(TEST_CRYPTO): src/test_crypto.o src/sha256.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TEST_ELF): src/test_elf.o src/collector.o src/sha256.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 %.o: %.c
@@ -41,7 +45,7 @@ dist:
 
 clean:
 	rm -f $(foreach a,aarch64 x86_64,dist/$(a)/$(TARGET))
-	rm -f $(OBJS) src/test_crypto.o $(TARGET) $(TEST_CRYPTO)
+	rm -f $(OBJS) src/test_crypto.o src/test_elf.o $(TARGET) $(TEST_CRYPTO) $(TEST_ELF)
 
 install: $(TARGET)
 	install -d $(DESTDIR)/usr/local/bin

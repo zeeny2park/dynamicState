@@ -1,3 +1,4 @@
+#include <stdio.h>
 #ifndef DYNAMICSTATE_COLLECTOR_H
 #define DYNAMICSTATE_COLLECTOR_H
 
@@ -87,6 +88,7 @@ void collector_init_config(collector_config_t *cfg);
 int collector_get_exe_path(pid_t pid, char *buf, size_t buf_size);
 int collector_get_process_starttime(pid_t pid, uint64_t *starttime_out);
 int collector_read_elf_build_id(const char *exe_path, char *build_id_out, size_t max_len);
+void collector_emit_elf_identity_json(FILE *out, const char *exe_path);
 int collector_parse_maps(pid_t pid, const char *exe_path, parsed_region_t **regions_out, int *count_out);
 int collector_compare_maps(const parsed_region_t *before, int count_before, const parsed_region_t *after, int count_after);
 void collector_classify_region(parsed_region_t *r, const char *exe_path);
