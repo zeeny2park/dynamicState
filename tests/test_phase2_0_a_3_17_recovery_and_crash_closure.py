@@ -655,6 +655,23 @@ print('DIFF_EV_REPLAY_BLOCKED')
         self.assertEqual(bundle2["identity"]["build_id"], fake_bid)
         self.assertEqual(ad2._pinned_identities[4242]["build_id"], fake_bid)
 
+        # Verify prefetch_snapshot() also preserves build_id/elf_type/pt_loads/elf_identity_status in _last_identity_cache
+        snap_with_status = dict(snap_payload, elf_identity_status="OK")
+        def _fake_pref_runner(args, timeout, input_bytes=None):
+            return 0, json.dumps(snap_with_status), ""
+        ad3 = RemoteSshTargetAdapter(
+            host="127.0.0.1", user="root", port=22,
+            collector_path="/tmp/dynamicstate-collector",
+            command_runner=_fake_pref_runner,
+            use_daemon=False,
+        )
+        ad3.prefetch_snapshot(4242, force=True)
+        id3 = ad3.get_process_identity(4242)
+        self.assertEqual(id3["build_id"], fake_bid)
+        self.assertEqual(id3["elf_type"], "ET_DYN")
+        self.assertEqual(len(id3["pt_loads"]), 1)
+        self.assertEqual(id3.get("elf_identity_status"), "OK")
+
 
     def test_07_post_commit_receipt_failure_preserves_root_cause_without_illegal_rollback(self):
         """Regression: post-commit receipt failure must not attempt illegal COMMITTED -> FAILED rollback."""

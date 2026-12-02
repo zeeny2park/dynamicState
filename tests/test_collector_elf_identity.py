@@ -270,5 +270,26 @@ class TestCollectorElfIdentityParser(unittest.TestCase):
         self.assertEqual(len(out_over["pt_loads"]), 2)
 
 
+    def test_08_p_vaddr_plus_p_memsz_overflow_rejected_elf32_and_elf64(self):
+        seg64 = [{"p_offset": 0, "p_vaddr": 0xFFFFFFFFFFFFF000, "p_paddr": 0, "p_filesz": 64, "p_memsz": 0x2000, "p_flags": 5, "p_align": 4096}]
+        seg32 = [{"p_offset": 0, "p_vaddr": 0xFFFFF000, "p_paddr": 0, "p_filesz": 64, "p_memsz": 0x2000, "p_flags": 5, "p_align": 4096}]
+        out64 = self._run_test_elf(_make_elf(is_64=True, is_be=False, pt_loads=seg64, pad_file_to=4096), "vaddr_ovf64.elf")
+        out32 = self._run_test_elf(_make_elf(is_64=False, is_be=False, pt_loads=seg32, pad_file_to=4096), "vaddr_ovf32.elf")
+        self.assertEqual(out64.get("elf_identity_status"), "INVALID_ELF")
+        self.assertEqual(out32.get("elf_identity_status"), "INVALID_ELF")
+        self.assertNotIn("pt_loads", out64)
+        self.assertNotIn("pt_loads", out32)
+
+    def test_09_real_system_elf_binaries_have_zero_false_rejections(self):
+        candidates = [p for p in ("/bin/ls", "/bin/bash", "/usr/bin/python3", "/usr/bin/gcc", os.path.join(COLLECTOR_DIR, "dynamicstate-collector")) if os.path.isfile(p)]
+        self.assertGreaterEqual(len(candidates), 2)
+        for path in candidates:
+            res = subprocess.run([TEST_ELF_BIN, path], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"test_elf failed on {path}: {res.stderr}")
+            out = json.loads(res.stdout)
+            self.assertEqual(out.get("elf_identity_status"), "OK", f"False rejection on real ELF {path}: {out}")
+            self.assertIn(out.get("elf_type"), ("ET_DYN", "ET_EXEC"), f"Unexpected elf_type on {path}: {out}")
+            self.assertGreaterEqual(len(out.get("pt_loads") or []), 2, f"Missing PT_LOADs on {path}: {out}")
+
 if __name__ == "__main__":
     unittest.main()

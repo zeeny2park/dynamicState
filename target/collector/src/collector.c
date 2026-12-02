@@ -338,13 +338,17 @@ typedef struct {
 void collector_emit_elf_identity_json(FILE *out, const char *exe_path) {
     if (!out || !exe_path || !exe_path[0]) return;
     int fd = open(exe_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
+    if (fd < 0) {
+        fputs(",\"elf_identity_status\":\"UNAVAILABLE\"", out);
+        return;
+    }
 
     uint64_t file_size = 0, phoff = 0;
     int is_64 = 0, is_be = 0;
     uint16_t e_type = 0, phentsize = 0, phnum = 0;
     if (elf_parse_header_meta(fd, &file_size, &is_64, &is_be, &e_type, &phoff, &phentsize, &phnum) != 0) {
         close(fd);
+        fputs(",\"elf_identity_status\":\"INVALID_ELF\"", out);
         return;
     }
 
@@ -361,11 +365,13 @@ void collector_emit_elf_identity_json(FILE *out, const char *exe_path) {
         uint64_t entry_off = phoff + (uint64_t)i * (uint64_t)phentsize;
         if (!elf_range_fits_off_t(entry_off, (uint64_t)ph_sz)) {
             close(fd);
+            fputs(",\"elf_identity_status\":\"INVALID_ELF\"", out);
             return;
         }
         unsigned char ph[56];
         if (pread(fd, ph, ph_sz, (off_t)entry_off) != (ssize_t)ph_sz) {
             close(fd);
+            fputs(",\"elf_identity_status\":\"INVALID_ELF\"", out);
             return; /* Truncated or unreadable program header: fail closed with no partial JSON */
         }
         uint32_t p_type = elf_rd32(ph, is_be);
@@ -393,23 +399,36 @@ void collector_emit_elf_identity_json(FILE *out, const char *exe_path) {
         /* Strict PT_LOAD structural invariants (System V ELF ABI):
          * 1. p_filesz <= p_memsz
          * 2. p_offset + p_filesz <= file_size (overflow-safe)
-         * 3. If p_align > 1: p_align must be a power of 2 and (p_offset % p_align) == (p_vaddr % p_align)
+         * 3. p_vaddr + p_memsz must not wrap ELF32 (0xFFFFFFFF) or ELF64 (UINT64_MAX) address space
+         * 4. If p_align > 1: p_align must be a power of 2 and (p_offset % p_align) == (p_vaddr % p_align)
          */
         if (seg.p_filesz > seg.p_memsz) {
             close(fd);
+            fputs(",\"elf_identity_status\":\"INVALID_ELF\"", out);
             return;
         }
         if (seg.p_filesz > 0 && (seg.p_offset > file_size || seg.p_filesz > file_size - seg.p_offset)) {
             close(fd);
+            fputs(",\"elf_identity_status\":\"INVALID_ELF\"", out);
             return;
+        }
+        {
+            uint64_t max_vaddr = is_64 ? UINT64_MAX : (uint64_t)0xFFFFFFFFULL;
+            if (seg.p_vaddr > max_vaddr || seg.p_memsz > max_vaddr || seg.p_vaddr > max_vaddr - seg.p_memsz) {
+                close(fd);
+                fputs(",\"elf_identity_status\":\"INVALID_ELF\"", out);
+                return;
+            }
         }
         if (seg.p_align > 1) {
             if ((seg.p_align & (seg.p_align - 1u)) != 0) {
                 close(fd);
+                fputs(",\"elf_identity_status\":\"INVALID_ELF\"", out);
                 return;
             }
             if (((seg.p_offset ^ seg.p_vaddr) & (seg.p_align - 1u)) != 0) {
                 close(fd);
+                fputs(",\"elf_identity_status\":\"INVALID_ELF\"", out);
                 return;
             }
         }
@@ -430,7 +449,7 @@ void collector_emit_elf_identity_json(FILE *out, const char *exe_path) {
 
     int pt_loads_truncated = phdrs_truncated || (scanned_loads > MAX_PT_LOADS);
     const char *et_str = (e_type == 2) ? "ET_EXEC" : (e_type == 3) ? "ET_DYN" : "unknown";
-    fprintf(out, ",\"elf_type\":\"%s\",\"phdrs_truncated\":%s,\"pt_loads_truncated\":%s,\"pt_loads_scanned\":%zu",
+    fprintf(out, ",\"elf_identity_status\":\"OK\",\"elf_type\":\"%s\",\"phdrs_truncated\":%s,\"pt_loads_truncated\":%s,\"pt_loads_scanned\":%zu",
             et_str,
             phdrs_truncated ? "true" : "false",
             pt_loads_truncated ? "true" : "false",

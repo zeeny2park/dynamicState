@@ -3207,6 +3207,14 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                     base_id["exe_fingerprint"] = str(payload["exe_fp"])
                 if payload.get("machine") and not base_id.get("architecture"):
                     base_id["architecture"] = str(payload["machine"]).strip()
+                if payload.get("build_id") and not base_id.get("build_id"):
+                    base_id["build_id"] = str(payload["build_id"]).strip()
+                if payload.get("elf_type") and (not base_id.get("elf_type") or base_id.get("elf_type") == "unknown"):
+                    base_id["elf_type"] = str(payload["elf_type"]).strip()
+                if isinstance(payload.get("pt_loads"), list) and not base_id.get("pt_loads"):
+                    base_id["pt_loads"] = [dict(x) for x in payload["pt_loads"] if isinstance(x, dict)]
+                if payload.get("elf_identity_status") is not None:
+                    base_id["elf_identity_status"] = payload["elf_identity_status"]
                 self._last_identity_cache[int(pid)] = (now, base_id)
         return payload
 
@@ -3452,6 +3460,7 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             "process_identity": f"{int(pid)}:{snap_st}:{snap_boot}" if snap_st else f"{int(pid)}::{snap_boot}",
             "architecture": str(snap_payload.get("machine") or "unknown").strip(),
             "elf_type": snap_elf_type,
+            "elf_identity_status": snap_payload.get("elf_identity_status"),
             "build_id": snap_bid,
             "pt_loads": snap_pt_loads,
             "is_remote": True,
@@ -3481,6 +3490,10 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                     "boot_id": str(snap.get("boot_id") or "").strip(),
                     "exe_fp": str(snap.get("exe_fp") or ""),
                     "machine": str(snap.get("machine") or ""),
+                    "build_id": str(snap.get("build_id") or "").strip() or None,
+                    "elf_type": str(snap.get("elf_type") or "").strip() or None,
+                    "elf_identity_status": snap.get("elf_identity_status"),
+                    "pt_loads": snap.get("pt_loads") if isinstance(snap.get("pt_loads"), list) else None,
                     "hdr": None,
                 }
         if self.collector_path and self._proc_cmds_unsupported_for != self.collector_path:
@@ -3493,9 +3506,18 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                             hdr = bytes.fromhex(payload["hdr_hex"])
                         except ValueError:
                             hdr = None
-                    return {"exe": str(payload.get("exe") or ""), "stat": str(payload.get("stat") or "").strip(),
-                            "boot_id": str(payload.get("boot_id") or "").strip(), "exe_fp": str(payload.get("exe_fp") or ""),
-                            "machine": str(payload.get("machine") or ""), "hdr": hdr}
+                    return {
+                        "exe": str(payload.get("exe") or ""),
+                        "stat": str(payload.get("stat") or "").strip(),
+                        "boot_id": str(payload.get("boot_id") or "").strip(),
+                        "exe_fp": str(payload.get("exe_fp") or ""),
+                        "machine": str(payload.get("machine") or ""),
+                        "build_id": str(payload.get("build_id") or "").strip() or None,
+                        "elf_type": str(payload.get("elf_type") or "").strip() or None,
+                        "elf_identity_status": payload.get("elf_identity_status"),
+                        "pt_loads": payload.get("pt_loads") if isinstance(payload.get("pt_loads"), list) else None,
+                        "hdr": hdr,
+                    }
                 err = payload.get("error")
                 if err == "UNKNOWN_COMMAND":
                     self._proc_cmds_unsupported_for = self.collector_path
@@ -3630,15 +3652,19 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             cached = self._last_identity_cache.get(int(pid))
             if cached is not None and (time.monotonic() - cached[0]) < 60.0:
                 return dict(cached[1])
-        first = int(pid) not in self._ident_seen
-        pr = self._identity_probe(pid, with_header=first) or {}
+        snap_probe = self._identity_probe(pid, with_header=False) if self._active_snapshot(pid) is not None else None
+        if snap_probe and snap_probe.get("build_id") and snap_probe.get("elf_type"):
+            pr = snap_probe
+        else:
+            first = int(pid) not in self._ident_seen
+            pr = self._identity_probe(pid, with_header=first) or {}
         if not pr:
             cached = self._last_identity_cache.get(int(pid))
             if cached is not None and (time.monotonic() - cached[0]) < 60.0:
                 return dict(cached[1])
         exe, fp = pr.get("exe", ""), pr.get("exe_fp", "")
         ent = self._exe_entry(exe, fp, pr.get("hdr"))
-        if ent is None and exe and pr.get("hdr") is None:
+        if ent is None and exe and pr.get("hdr") is None and not (pr.get("build_id") and pr.get("elf_type")):
             pr2 = self._identity_probe(pid, with_header=True)   # cache miss (new executable image)
             if pr2:
                 pr = {**pr, **{k: pr2[k] for k in ("hdr", "exe_fp", "exe") if pr2.get(k)}}
@@ -3650,8 +3676,10 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             ent = self._exe_entry(exe, "", pr["hdr"])   # no fingerprint: parse, do not cache
         arch = (ent or {}).get("arch", "unknown")
         elf_type = (ent or {}).get("elf_type", "unknown")
-        build_id = (ent or {}).get("build_id")
-        pt_loads = (ent or {}).get("pt_loads", [])
+        if elf_type == "unknown" and pr.get("elf_type"):
+            elf_type = str(pr["elf_type"])
+        build_id = (ent or {}).get("build_id") or pr.get("build_id")
+        pt_loads = (ent or {}).get("pt_loads") or pr.get("pt_loads") or []
         if arch == "unknown" and pr.get("machine"):
             arch = pr["machine"].strip()
         start_time = self._start_time_from_stat(pr.get("stat", ""))

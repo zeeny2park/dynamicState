@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
 
 static void wr16(unsigned char *p, uint16_t v, int be) {
@@ -31,7 +32,16 @@ static int run_emit_to_buf(const unsigned char *blob, size_t len, char *out_buf,
         fd = mkstemp(path_buf);
     }
     if (fd < 0) return -1;
-    if (write(fd, blob, len) != (ssize_t)len) { close(fd); unlink(path_buf); return -1; }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, blob + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd); unlink(path_buf); return -1;
+        }
+        if (w == 0) { close(fd); unlink(path_buf); return -1; }
+        off += (size_t)w;
+    }
     close(fd);
 
     FILE *mem = tmpfile();
@@ -78,7 +88,7 @@ static int run_selftest(void) {
     wr64(buf + 64 + 32, 500, 0);
     wr64(buf + 64 + 40, 500, 0);
     if (run_emit_to_buf(buf, sizeof(buf), json, sizeof(json)) != 0 ||
-        strcmp(json, "{\"ok\":true}") != 0) {
+        strcmp(json, "{\"ok\":true,\"elf_identity_status\":\"INVALID_ELF\"}") != 0) {
         fprintf(stderr, "FAIL selftest 2 (p_offset+p_filesz > file_size): %s\n", json);
         return 1;
     }
@@ -87,7 +97,7 @@ static int run_selftest(void) {
     wr64(buf + 64 + 32, 128, 0);
     wr64(buf + 64 + 40, 64, 0);
     if (run_emit_to_buf(buf, sizeof(buf), json, sizeof(json)) != 0 ||
-        strcmp(json, "{\"ok\":true}") != 0) {
+        strcmp(json, "{\"ok\":true,\"elf_identity_status\":\"INVALID_ELF\"}") != 0) {
         fprintf(stderr, "FAIL selftest 3 (p_filesz > p_memsz): %s\n", json);
         return 1;
     }
@@ -97,7 +107,7 @@ static int run_selftest(void) {
     wr64(buf + 64 + 40, 64, 0);
     wr64(buf + 64 + 48, 3000, 0);
     if (run_emit_to_buf(buf, sizeof(buf), json, sizeof(json)) != 0 ||
-        strcmp(json, "{\"ok\":true}") != 0) {
+        strcmp(json, "{\"ok\":true,\"elf_identity_status\":\"INVALID_ELF\"}") != 0) {
         fprintf(stderr, "FAIL selftest 4 (non-power-of-2 p_align): %s\n", json);
         return 1;
     }
@@ -107,7 +117,7 @@ static int run_selftest(void) {
     wr64(buf + 64 + 16, 0x1000, 0);
     wr64(buf + 64 + 48, 0x1000, 0);
     if (run_emit_to_buf(buf, sizeof(buf), json, sizeof(json)) != 0 ||
-        strcmp(json, "{\"ok\":true}") != 0) {
+        strcmp(json, "{\"ok\":true,\"elf_identity_status\":\"INVALID_ELF\"}") != 0) {
         fprintf(stderr, "FAIL selftest 5 (alignment mismatch): %s\n", json);
         return 1;
     }
@@ -116,8 +126,21 @@ static int run_selftest(void) {
     wr64(buf + 64 + 8, 0, 0);
     wr16(buf + 56, 0xFFFFu, 0);
     if (run_emit_to_buf(buf, sizeof(buf), json, sizeof(json)) != 0 ||
-        strcmp(json, "{\"ok\":true}") != 0) {
+        strcmp(json, "{\"ok\":true,\"elf_identity_status\":\"INVALID_ELF\"}") != 0) {
         fprintf(stderr, "FAIL selftest 6 (PN_XNUM): %s\n", json);
+        return 1;
+    }
+
+    /* 7. Reject p_vaddr + p_memsz address-space overflow (ELF64) */
+    wr16(buf + 56, 1, 0);
+    wr64(buf + 64 + 8, 0, 0);
+    wr64(buf + 64 + 16, 0xFFFFFFFFFFFFF000ULL, 0);
+    wr64(buf + 64 + 32, 64, 0);
+    wr64(buf + 64 + 40, 0x2000ULL, 0);
+    wr64(buf + 64 + 48, 0x1000ULL, 0);
+    if (run_emit_to_buf(buf, sizeof(buf), json, sizeof(json)) != 0 ||
+        strcmp(json, "{\"ok\":true,\"elf_identity_status\":\"INVALID_ELF\"}") != 0) {
+        fprintf(stderr, "FAIL selftest 7 (p_vaddr+p_memsz overflow): %s\n", json);
         return 1;
     }
 
