@@ -3384,13 +3384,14 @@ class AdaptiveInvestigationSession:
                         transaction=committed_tx,
                     )
                 except Exception as tx_err:
-                    try:
-                        self.adapter.rollback_capture_transaction(step_tx, str(tx_err))
-                    except Exception as rollback_err:
-                        if getattr(step_tx, "require_lifecycle_persistence", False):
-                            raise RuntimeError(
-                                f"Mandatory capture transaction failed and rollback persistence failed: {rollback_err}"
-                            ) from tx_err
+                    if not getattr(step_tx, "committed", False) and not getattr(step_tx, "aborted", False):
+                        try:
+                            self.adapter.rollback_capture_transaction(step_tx, str(tx_err))
+                        except Exception as rollback_err:
+                            if getattr(step_tx, "require_lifecycle_persistence", False):
+                                raise RuntimeError(
+                                    f"Mandatory capture transaction failed and rollback persistence failed: {rollback_err}"
+                                ) from tx_err
                     step_rcpt = None
                     if getattr(step_tx, "require_lifecycle_persistence", False):
                         raise RuntimeError(
@@ -5491,9 +5492,10 @@ class AdaptiveInvestigationSession:
             if isinstance(r, dict)
         ]
         if data.get("ledger") and isinstance(data["ledger"], dict):
-            sess.ledger = EvidenceLedger.from_dict(data["ledger"])
+            sess_ts = getattr(sess.adapter, "trust_store", None)
+            sess.ledger = EvidenceLedger.from_dict(data["ledger"], trust_store=sess_ts)
             if hasattr(sess.ledger, "trust_store") and getattr(sess.ledger, "trust_store", None) is None:
-                sess.ledger.trust_store = getattr(sess.adapter, "trust_store", None)
+                sess.ledger.trust_store = sess_ts
         sess.active_hypotheses = [
             ExpertHypothesis.from_dict(h) for h in data.get("active_hypotheses", [])
             if isinstance(h, dict)

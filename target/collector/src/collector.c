@@ -1887,6 +1887,14 @@ int collector_report_ident(pid_t pid, int with_header, void *out_file) {
         fprintf(out, ",\"exe_fp\":\"%llu:%llu:%lld\"", (unsigned long long)st.st_ino,
                 (unsigned long long)st.st_size, (long long)st.st_mtime);
     }
+    {
+        char elf_bid[128];
+        if (collector_read_elf_build_id(path, elf_bid, sizeof(elf_bid)) == 0 && elf_bid[0] != '\0') {
+            fputs(",\"build_id\":\"", out);
+            put_json_escaped(out, elf_bid, strlen(elf_bid));
+            fputc('"', out);
+        }
+    }
     if (slurp_small("/proc/sys/kernel/random/boot_id", raw, sizeof(raw)) > 0) {
         size_t n = strlen(raw);
         while (n > 0 && (raw[n - 1] == '\n' || raw[n - 1] == '\r')) raw[--n] = '\0';
@@ -2059,6 +2067,14 @@ int collector_report_snapshot(pid_t pid, void *out_file) {
     if (stat(path, &st) == 0) {
         fprintf(out, ",\"exe_fp\":\"%llu:%llu:%lld\"", (unsigned long long)st.st_ino,
                 (unsigned long long)st.st_size, (long long)st.st_mtime);
+    }
+    {
+        char elf_bid[128];
+        if (collector_read_elf_build_id(path, elf_bid, sizeof(elf_bid)) == 0 && elf_bid[0] != '\0') {
+            fputs(",\"build_id\":\"", out);
+            put_json_escaped(out, elf_bid, strlen(elf_bid));
+            fputc('"', out);
+        }
     }
     if (slurp_small("/proc/sys/kernel/random/boot_id", raw, sizeof(raw)) > 0) {
         size_t n = strlen(raw);

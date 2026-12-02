@@ -3422,6 +3422,19 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         snap_boot = str(snap_payload.get("boot_id") or "")
         snap_fp = str(snap_payload.get("exe_fp") or "")
         snap_st = self._start_time_from_stat(snap_stat)
+        snap_bid = str(snap_payload.get("build_id") or "").strip() or None
+        snap_elf_type = "unknown"
+        snap_pt_loads: List[Dict[str, Any]] = []
+        if snap_bid is None and snap_exe:
+            ent = self._exe_entry(snap_exe, snap_fp, None)
+            if ent is None:
+                pr_hdr = self._identity_probe(pid, with_header=True)
+                if pr_hdr and pr_hdr.get("hdr"):
+                    ent = self._exe_entry(snap_exe, snap_fp, pr_hdr.get("hdr"))
+            if ent is not None:
+                snap_bid = ent.get("build_id") or None
+                snap_elf_type = ent.get("elf_type", "unknown")
+                snap_pt_loads = [dict(x) for x in (ent.get("pt_loads") or [])]
         ident_dict: Dict[str, Any] = {
             "pid": int(pid),
             "executable": snap_exe,
@@ -3431,7 +3444,9 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             "boot_id": snap_boot,
             "process_identity": f"{int(pid)}:{snap_st}:{snap_boot}" if snap_st else f"{int(pid)}::{snap_boot}",
             "architecture": str(snap_payload.get("machine") or "unknown").strip(),
-            "build_id": None,
+            "elf_type": snap_elf_type,
+            "build_id": snap_bid,
+            "pt_loads": snap_pt_loads,
             "is_remote": True,
             "host": self.target_host(),
         }
