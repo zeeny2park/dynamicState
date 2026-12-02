@@ -3089,6 +3089,109 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         finally:
             self._snapshot_scope_depth = max(0, self._snapshot_scope_depth - 1)
 
+    _ELF_TRUNCATION_KEYS = (
+        "phdrs_truncated",
+        "pt_loads_truncated",
+        "pt_loads_scanned",
+        "pt_loads_total",
+    )
+
+    @staticmethod
+    def _identity_changed(
+        prev: Optional[Dict[str, Any]],
+        *,
+        host: str,
+        boot_id: str,
+        pid: int,
+        start_time: str,
+        exe: str,
+        exe_fp: str,
+    ) -> bool:
+        """Returns True if process identity tuple (host, boot_id, pid, start_time)
+        or executable image (executable, exe_fingerprint) changed relative to prev."""
+        if not prev:
+            return False
+        prev_host = str(prev.get("host") or "")
+        if prev_host and host and prev_host != host:
+            return True
+        prev_pid = prev.get("pid")
+        if prev_pid is not None and int(prev_pid) != int(pid):
+            return True
+        prev_boot = str(prev.get("boot_id") or "")
+        if prev_boot and boot_id and prev_boot != boot_id:
+            return True
+        prev_st = str(prev.get("start_time") or "")
+        if prev_st and start_time and prev_st != start_time:
+            return True
+        prev_exe = str(prev.get("executable") or "")
+        if prev_exe and exe and prev_exe != exe:
+            return True
+        prev_fp = str(prev.get("exe_fingerprint") or "")
+        if prev_fp and exe_fp and prev_fp != exe_fp:
+            return True
+        return False
+
+    def _invalidate_pid_caches(self, pid: int, *, keep_snapshot: bool = False) -> None:
+        p = int(pid)
+        self._last_identity_cache.pop(p, None)
+        self._ident_seen.discard(p)
+        self._maps_micro_cache.pop(p, None)
+        self._status_micro_cache.pop(p, None)
+        self._threads_raw_micro_cache.pop(p, None)
+        if not keep_snapshot:
+            self._snapshot_cache.pop(p, None)
+
+    @classmethod
+    def _apply_elf_metadata(
+        cls,
+        target: Dict[str, Any],
+        source: Dict[str, Any],
+        *,
+        identity_changed: bool,
+    ) -> None:
+        raw_status = source.get("elf_identity_status")
+        if raw_status is not None:
+            target["elf_identity_status"] = str(raw_status)
+        elif identity_changed:
+            target.pop("elf_identity_status", None)
+
+        for k in cls._ELF_TRUNCATION_KEYS:
+            if source.get(k) is not None:
+                target[k] = source[k]
+            elif identity_changed:
+                target.pop(k, None)
+
+        if target.get("elf_identity_status") == "INVALID_ELF":
+            target["build_id"] = None
+            target["elf_type"] = "unknown"
+            target["pt_loads"] = []
+            return
+
+        src_bid = str(source.get("build_id") or "").strip() or None
+        src_elf_type = str(source.get("elf_type") or "").strip() or None
+        src_pt_loads = (
+            [dict(x) for x in source["pt_loads"] if isinstance(x, dict)]
+            if isinstance(source.get("pt_loads"), list) else None
+        )
+
+        if identity_changed:
+            target["build_id"] = src_bid
+            target["elf_type"] = src_elf_type or "unknown"
+            target["pt_loads"] = src_pt_loads if src_pt_loads is not None else []
+        else:
+            if src_bid is not None:
+                target["build_id"] = src_bid
+            elif "build_id" not in target:
+                target["build_id"] = None
+            if src_elf_type and src_elf_type != "unknown":
+                target["elf_type"] = src_elf_type
+            elif not target.get("elf_type"):
+                target["elf_type"] = "unknown"
+            if src_pt_loads is not None and (src_pt_loads or not target.get("pt_loads")):
+                target["pt_loads"] = src_pt_loads
+            elif "pt_loads" not in target:
+                target["pt_loads"] = []
+
     def prefetch_snapshot(
         self,
         pid: int,
@@ -3125,6 +3228,7 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                     self._snapshot_unsupported_for = self.collector_path
                     payload = None
                 elif payload.get("error") == "TARGET_TERMINATED":
+                    self._invalidate_pid_caches(int(pid), keep_snapshot=True)
                     self._snapshot_cache[int(pid)] = (now, {"terminated": True}, self.ALL_SNAPSHOT_DOMAINS)
                     return None
             if payload is not None:
@@ -3146,6 +3250,7 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                 return cached_payload if is_fresh else None
             self._last_snapshot_error = None
             if new_data.get("terminated"):
+                self._invalidate_pid_caches(int(pid), keep_snapshot=True)
                 self._snapshot_cache[int(pid)] = (now, {"terminated": True}, self.ALL_SNAPSHOT_DOMAINS)
                 return None
 
@@ -3162,7 +3267,24 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                     self._snapshot_cache.pop(int(pid), None)
                     return None
 
+            shell_identity_changed = False
             if is_fresh and cached_payload is not None:
+                old_st = self._start_time_from_stat(str(cached_payload.get("stat") or ""))
+                new_st = self._start_time_from_stat(str(new_data.get("stat") or ""))
+                old_boot = str(cached_payload.get("boot_id") or "")
+                new_boot = str(new_data.get("boot_id") or "")
+                old_exe = str(cached_payload.get("exe") or "")
+                new_exe = str(new_data.get("exe") or "")
+                old_fp = str(cached_payload.get("exe_fp") or "")
+                new_fp = str(new_data.get("exe_fp") or "")
+                if (
+                    (old_st and new_st and old_st != new_st)
+                    or (old_boot and new_boot and old_boot != new_boot)
+                    or (old_exe and new_exe and old_exe != new_exe)
+                    or (old_fp and new_fp and old_fp != new_fp)
+                ):
+                    shell_identity_changed = True
+            if is_fresh and cached_payload is not None and not shell_identity_changed:
                 payload = dict(cached_payload)
                 for k, v in new_data.items():
                     if v is not None:
@@ -3189,32 +3311,43 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             snap_stat = str(payload.get("stat") or "")
             snap_exe = str(payload.get("exe") or "")
             snap_boot = str(payload.get("boot_id") or "")
+            snap_fp = str(payload.get("exe_fp") or "")
             snap_st = self._start_time_from_stat(snap_stat)
             if snap_st and snap_exe:
-                prev_id = self._last_identity_cache.get(int(pid))
-                base_id = dict(prev_id[1]) if prev_id else {}
+                prev_entry = self._last_identity_cache.get(int(pid))
+                prev_id = prev_entry[1] if prev_entry else None
+                changed = self._identity_changed(
+                    prev_id,
+                    host=self.target_host(),
+                    boot_id=snap_boot,
+                    pid=int(pid),
+                    start_time=snap_st,
+                    exe=snap_exe,
+                    exe_fp=snap_fp,
+                )
+                if changed:
+                    self._invalidate_pid_caches(int(pid), keep_snapshot=True)
+                    base_id: Dict[str, Any] = {}
+                else:
+                    base_id = dict(prev_id) if prev_id else {}
+                eff_boot = snap_boot if (changed or snap_boot) else str(base_id.get("boot_id") or "")
                 base_id.update({
                     "pid": int(pid),
                     "executable": snap_exe,
                     "executable_identity": f"{snap_exe}:remote",
                     "start_time": snap_st,
-                    "boot_id": snap_boot or base_id.get("boot_id", ""),
-                    "process_identity": f"{int(pid)}:{snap_st}:{snap_boot or base_id.get('boot_id', '')}",
+                    "boot_id": eff_boot,
+                    "process_identity": f"{int(pid)}:{snap_st}:{eff_boot}",
                     "is_remote": True,
                     "host": self.target_host(),
                 })
-                if payload.get("exe_fp"):
-                    base_id["exe_fingerprint"] = str(payload["exe_fp"])
-                if payload.get("machine") and not base_id.get("architecture"):
+                if snap_fp:
+                    base_id["exe_fingerprint"] = snap_fp
+                elif changed:
+                    base_id["exe_fingerprint"] = ""
+                if payload.get("machine") and (changed or not base_id.get("architecture")):
                     base_id["architecture"] = str(payload["machine"]).strip()
-                if payload.get("build_id") and not base_id.get("build_id"):
-                    base_id["build_id"] = str(payload["build_id"]).strip()
-                if payload.get("elf_type") and (not base_id.get("elf_type") or base_id.get("elf_type") == "unknown"):
-                    base_id["elf_type"] = str(payload["elf_type"]).strip()
-                if isinstance(payload.get("pt_loads"), list) and not base_id.get("pt_loads"):
-                    base_id["pt_loads"] = [dict(x) for x in payload["pt_loads"] if isinstance(x, dict)]
-                if payload.get("elf_identity_status") is not None:
-                    base_id["elf_identity_status"] = payload["elf_identity_status"]
+                self._apply_elf_metadata(base_id, payload, identity_changed=changed)
                 self._last_identity_cache[int(pid)] = (now, base_id)
         return payload
 
@@ -3313,13 +3446,22 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             return False
         pid = int(pid_val)
         now = time.monotonic()
+        self._invalidate_pid_caches(pid, keep_snapshot=True)
         self._hydrated_bundle_mode = True
         self._snapshot_cache[pid] = (now, dict(snap), frozenset(self.ALL_SNAPSHOT_DOMAINS))
         self._liveness_cache[pid] = (now, not bool(snap.get("terminated")))
         if isinstance(ident, dict) and ident:
-            self._last_identity_cache[pid] = (now, dict(ident))
+            ident_copy = dict(ident)
+            for k in ("elf_identity_status", *self._ELF_TRUNCATION_KEYS):
+                if ident_copy.get(k) is None and snap.get(k) is not None:
+                    ident_copy[k] = snap[k]
+            if ident_copy.get("elf_identity_status") == "INVALID_ELF":
+                ident_copy["build_id"] = None
+                ident_copy["elf_type"] = "unknown"
+                ident_copy["pt_loads"] = []
+            self._last_identity_cache[pid] = (now, ident_copy)
             self._ident_seen.add(pid)
-            self._pinned_identities[pid] = dict(ident)
+            self._pinned_identities[pid] = dict(ident_copy)
         osrel = str(snap.get("osrelease") or "").strip()
         if osrel and re.fullmatch(r"\d+\.\d+[\w.+~-]*", osrel):
             self._target_kernel_release = osrel
@@ -3430,26 +3572,32 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         snap_boot = str(snap_payload.get("boot_id") or "")
         snap_fp = str(snap_payload.get("exe_fp") or "")
         snap_st = self._start_time_from_stat(snap_stat)
-        snap_bid = str(snap_payload.get("build_id") or "").strip() or None
-        snap_elf_type = str(snap_payload.get("elf_type") or "unknown").strip() or "unknown"
-        raw_pt_loads = snap_payload.get("pt_loads")
-        snap_pt_loads: List[Dict[str, Any]] = (
-            [dict(x) for x in raw_pt_loads if isinstance(x, dict)]
-            if isinstance(raw_pt_loads, list) else []
-        )
-        if snap_exe and (snap_bid is None or snap_elf_type == "unknown" or not snap_pt_loads):
-            ent = self._exe_entry(snap_exe, snap_fp, None)
-            if ent is None and snap_bid is None:
-                pr_hdr = self._identity_probe(pid, with_header=True)
-                if pr_hdr and pr_hdr.get("hdr"):
-                    ent = self._exe_entry(snap_exe, snap_fp, pr_hdr.get("hdr"))
-            if ent is not None:
-                if snap_bid is None:
-                    snap_bid = ent.get("build_id") or None
-                if snap_elf_type == "unknown":
-                    snap_elf_type = ent.get("elf_type", "unknown")
-                if not snap_pt_loads:
-                    snap_pt_loads = [dict(x) for x in (ent.get("pt_loads") or [])]
+        snap_elf_status = snap_payload.get("elf_identity_status")
+        if snap_elf_status == "INVALID_ELF":
+            snap_bid = None
+            snap_elf_type = "unknown"
+            snap_pt_loads: List[Dict[str, Any]] = []
+        else:
+            snap_bid = str(snap_payload.get("build_id") or "").strip() or None
+            snap_elf_type = str(snap_payload.get("elf_type") or "unknown").strip() or "unknown"
+            raw_pt_loads = snap_payload.get("pt_loads")
+            snap_pt_loads = (
+                [dict(x) for x in raw_pt_loads if isinstance(x, dict)]
+                if isinstance(raw_pt_loads, list) else []
+            )
+            if snap_exe and (snap_bid is None or snap_elf_type == "unknown" or not snap_pt_loads):
+                ent = self._exe_entry(snap_exe, snap_fp, None)
+                if ent is None and snap_bid is None:
+                    pr_hdr = self._identity_probe(pid, with_header=True)
+                    if pr_hdr and pr_hdr.get("hdr"):
+                        ent = self._exe_entry(snap_exe, snap_fp, pr_hdr.get("hdr"))
+                if ent is not None:
+                    if snap_bid is None:
+                        snap_bid = ent.get("build_id") or None
+                    if snap_elf_type == "unknown":
+                        snap_elf_type = ent.get("elf_type", "unknown")
+                    if not snap_pt_loads:
+                        snap_pt_loads = [dict(x) for x in (ent.get("pt_loads") or [])]
         ident_dict: Dict[str, Any] = {
             "pid": int(pid),
             "executable": snap_exe,
@@ -3460,12 +3608,15 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             "process_identity": f"{int(pid)}:{snap_st}:{snap_boot}" if snap_st else f"{int(pid)}::{snap_boot}",
             "architecture": str(snap_payload.get("machine") or "unknown").strip(),
             "elf_type": snap_elf_type,
-            "elf_identity_status": snap_payload.get("elf_identity_status"),
+            "elf_identity_status": snap_elf_status,
             "build_id": snap_bid,
             "pt_loads": snap_pt_loads,
             "is_remote": True,
             "host": self.target_host(),
         }
+        for k in self._ELF_TRUNCATION_KEYS:
+            if snap_payload.get(k) is not None:
+                ident_dict[k] = snap_payload[k]
         bundle = {
             "host": self.target_host(),
             "pid": int(pid),
@@ -3476,15 +3627,21 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         self.hydrate_from_bundle(bundle)
         return bundle
 
-    def _identity_probe(self, pid: int, with_header: bool = False) -> Optional[Dict[str, Any]]:
+    def _identity_probe(
+        self,
+        pid: int,
+        with_header: bool = False,
+        *,
+        bypass_snapshot: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         """exe link, /proc/PID/stat, boot_id, exe fingerprint, uname -m (+ ELF header) in ONE exchange:
         a daemon request when the collector has IDENT, else ONE shell command.  None = transport failure."""
-        if not with_header:
+        if not with_header and not bypass_snapshot:
             snap = self._active_snapshot(pid)
             if snap is not None:
                 if snap.get("terminated"):
                     return {"exe": "", "stat": "", "boot_id": "", "exe_fp": "", "machine": "", "hdr": None}
-                return {
+                out = {
                     "exe": str(snap.get("exe") or ""),
                     "stat": str(snap.get("stat") or "").strip(),
                     "boot_id": str(snap.get("boot_id") or "").strip(),
@@ -3496,6 +3653,10 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                     "pt_loads": snap.get("pt_loads") if isinstance(snap.get("pt_loads"), list) else None,
                     "hdr": None,
                 }
+                for k in self._ELF_TRUNCATION_KEYS:
+                    if snap.get(k) is not None:
+                        out[k] = snap[k]
+                return out
         if self.collector_path and self._proc_cmds_unsupported_for != self.collector_path:
             payload = self._daemon_json(f"IDENT {int(pid)}" + (" HDR" if with_header else ""))
             if payload is not None:
@@ -3506,7 +3667,7 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                             hdr = bytes.fromhex(payload["hdr_hex"])
                         except ValueError:
                             hdr = None
-                    return {
+                    out = {
                         "exe": str(payload.get("exe") or ""),
                         "stat": str(payload.get("stat") or "").strip(),
                         "boot_id": str(payload.get("boot_id") or "").strip(),
@@ -3518,6 +3679,10 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                         "pt_loads": payload.get("pt_loads") if isinstance(payload.get("pt_loads"), list) else None,
                         "hdr": hdr,
                     }
+                    for k in self._ELF_TRUNCATION_KEYS:
+                        if payload.get(k) is not None:
+                            out[k] = payload[k]
+                    return out
                 err = payload.get("error")
                 if err == "UNKNOWN_COMMAND":
                     self._proc_cmds_unsupported_for = self.collector_path
@@ -3652,40 +3817,71 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             cached = self._last_identity_cache.get(int(pid))
             if cached is not None and (time.monotonic() - cached[0]) < 60.0:
                 return dict(cached[1])
-        snap_probe = self._identity_probe(pid, with_header=False) if self._active_snapshot(pid) is not None else None
-        if snap_probe and snap_probe.get("build_id") and snap_probe.get("elf_type"):
+        used_snapshot = False
+        if not force and self._active_snapshot(pid) is not None:
+            snap_probe = self._identity_probe(pid, with_header=False)
+        else:
+            snap_probe = None
+        if snap_probe and (
+            (snap_probe.get("build_id") and snap_probe.get("elf_type"))
+            or snap_probe.get("elf_identity_status") == "INVALID_ELF"
+        ):
             pr = snap_probe
+            used_snapshot = True
         else:
             first = int(pid) not in self._ident_seen
-            pr = self._identity_probe(pid, with_header=first) or {}
+            pr = self._identity_probe(pid, with_header=first, bypass_snapshot=force) or {}
         if not pr:
-            cached = self._last_identity_cache.get(int(pid))
-            if cached is not None and (time.monotonic() - cached[0]) < 60.0:
-                return dict(cached[1])
+            if not force:
+                cached = self._last_identity_cache.get(int(pid))
+                if cached is not None and (time.monotonic() - cached[0]) < 60.0:
+                    return dict(cached[1])
         exe, fp = pr.get("exe", ""), pr.get("exe_fp", "")
-        ent = self._exe_entry(exe, fp, pr.get("hdr"))
-        if ent is None and exe and pr.get("hdr") is None and not (pr.get("build_id") and pr.get("elf_type")):
-            pr2 = self._identity_probe(pid, with_header=True)   # cache miss (new executable image)
-            if pr2:
-                pr = {**pr, **{k: pr2[k] for k in ("hdr", "exe_fp", "exe") if pr2.get(k)}}
-                exe, fp = pr.get("exe", ""), pr.get("exe_fp", "")
-                ent = self._exe_entry(exe, fp, pr.get("hdr"))
-        if pr:
-            self._ident_seen.add(int(pid))
-        if ent is None and pr.get("hdr"):
-            ent = self._exe_entry(exe, "", pr["hdr"])   # no fingerprint: parse, do not cache
-        arch = (ent or {}).get("arch", "unknown")
-        elf_type = (ent or {}).get("elf_type", "unknown")
-        if elf_type == "unknown" and pr.get("elf_type"):
-            elf_type = str(pr["elf_type"])
-        build_id = (ent or {}).get("build_id") or pr.get("build_id")
-        pt_loads = (ent or {}).get("pt_loads") or pr.get("pt_loads") or []
-        if arch == "unknown" and pr.get("machine"):
-            arch = pr["machine"].strip()
         start_time = self._start_time_from_stat(pr.get("stat", ""))
         boot_id = pr.get("boot_id", "")
+        prev_entry = self._last_identity_cache.get(int(pid))
+        prev_id = prev_entry[1] if prev_entry else None
+        changed = self._identity_changed(
+            prev_id,
+            host=self.target_host(),
+            boot_id=boot_id,
+            pid=int(pid),
+            start_time=start_time,
+            exe=exe,
+            exe_fp=fp,
+        )
+        if changed:
+            self._invalidate_pid_caches(int(pid), keep_snapshot=used_snapshot)
 
-        res_ident = {
+        elf_status = pr.get("elf_identity_status")
+        if elf_status == "INVALID_ELF":
+            ent = None
+            arch = pr.get("machine", "").strip() or "unknown"
+            elf_type = "unknown"
+            build_id = None
+            pt_loads = []
+        else:
+            ent = self._exe_entry(exe, fp, pr.get("hdr"))
+            if ent is None and exe and pr.get("hdr") is None and not (pr.get("build_id") and pr.get("elf_type")):
+                pr2 = self._identity_probe(pid, with_header=True, bypass_snapshot=force)   # cache miss (new executable image)
+                if pr2:
+                    pr = {**pr, **{k: pr2[k] for k in ("hdr", "exe_fp", "exe") if pr2.get(k)}}
+                    exe, fp = pr.get("exe", ""), pr.get("exe_fp", "")
+                    ent = self._exe_entry(exe, fp, pr.get("hdr"))
+            if ent is None and pr.get("hdr"):
+                ent = self._exe_entry(exe, "", pr["hdr"])   # no fingerprint: parse, do not cache
+            arch = (ent or {}).get("arch", "unknown")
+            elf_type = (ent or {}).get("elf_type", "unknown")
+            if elf_type == "unknown" and pr.get("elf_type"):
+                elf_type = str(pr["elf_type"])
+            build_id = (ent or {}).get("build_id") or pr.get("build_id")
+            pt_loads = (ent or {}).get("pt_loads") or pr.get("pt_loads") or []
+            if arch == "unknown" and pr.get("machine"):
+                arch = pr["machine"].strip()
+        if pr:
+            self._ident_seen.add(int(pid))
+
+        res_ident: Dict[str, Any] = {
             "pid": pid,
             "executable": exe,
             "executable_identity": f"{exe}:remote",
@@ -3701,6 +3897,11 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             "is_remote": True,
             "host": self.target_host(),
         }
+        if elf_status is not None:
+            res_ident["elf_identity_status"] = str(elf_status)
+        for k in self._ELF_TRUNCATION_KEYS:
+            if pr.get(k) is not None:
+                res_ident[k] = pr[k]
         if start_time and exe:
             self._last_identity_cache[int(pid)] = (time.monotonic(), dict(res_ident))
         return res_ident

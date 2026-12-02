@@ -32,6 +32,31 @@ def calculate_load_bias(
       load_bias = mapping_start - (p_vaddr & ~(page_size - 1))
       Runtime address = link_time_address + load_bias.
     """
+    rt_status = None
+    rt_pt_truncated = False
+    rt_phdrs_truncated = False
+    if runtime_identity:
+        if isinstance(runtime_identity, dict):
+            rt_status = runtime_identity.get("elf_identity_status")
+            rt_pt_truncated = bool(runtime_identity.get("pt_loads_truncated"))
+            rt_phdrs_truncated = bool(runtime_identity.get("phdrs_truncated"))
+        else:
+            rt_status = getattr(runtime_identity, "elf_identity_status", None)
+            rt_pt_truncated = bool(getattr(runtime_identity, "pt_loads_truncated", False))
+            rt_phdrs_truncated = bool(getattr(runtime_identity, "phdrs_truncated", False))
+
+    has_companion_pt_loads = bool(companion_identity and companion_identity.pt_loads)
+    if not has_companion_pt_loads and rt_status == "INVALID_ELF":
+        return {
+            "load_bias": 0,
+            "load_bias_hex": "0x0",
+            "is_dyn": True,
+            "is_ambiguous": True,
+            "ambiguity_reason": "Runtime ELF identity is INVALID_ELF; refusing untrusted ELF load-bias calculation",
+            "verified_segments": 0,
+            "elf_identity_status": "INVALID_ELF",
+        }
+
     is_dyn = False
     elf_type = "unknown"
     if companion_identity and companion_identity.elf_type:
@@ -62,9 +87,20 @@ def calculate_load_bias(
 
     # Extract PT_LOAD segments
     pt_loads: List[Dict[str, Any]] = []
-    if companion_identity and companion_identity.pt_loads:
+    if has_companion_pt_loads:
         pt_loads = companion_identity.pt_loads
     elif runtime_identity:
+        if rt_pt_truncated or rt_phdrs_truncated:
+            return {
+                "load_bias": 0,
+                "load_bias_hex": "0x0",
+                "is_dyn": True,
+                "is_ambiguous": True,
+                "ambiguity_reason": "Runtime ELF PT_LOAD metadata is truncated; load bias cannot be verified",
+                "verified_segments": 0,
+                "pt_loads_truncated": rt_pt_truncated,
+                "phdrs_truncated": rt_phdrs_truncated,
+            }
         if isinstance(runtime_identity, dict):
             pt_loads = runtime_identity.get("pt_loads", [])
         else:

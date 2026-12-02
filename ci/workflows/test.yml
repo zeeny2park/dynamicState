@@ -283,6 +283,10 @@ jobs:
         run: |
           python3 scripts/run_unittest.py -v tests/test_collector_elf_identity.py
 
+      - name: Run Remote ELF Identity Cache Integrity Tests
+        run: |
+          python3 scripts/run_unittest.py -v tests/test_remote_elf_identity_cache_integrity.py
+
       - name: Run Phase 2.0-A.3.18 Persistence Failure Closure Tests
         run: |
           python3 scripts/run_unittest.py tests/test_phase2_0_a_3_18_persistence_failure_closure.py
