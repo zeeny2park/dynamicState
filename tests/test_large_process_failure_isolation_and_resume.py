@@ -183,6 +183,7 @@ class TestLargeProcessFailureIsolationAndResume(unittest.TestCase):
         and allow follow-up resume without stalling at 3-4 recipes."""
         import errno
         import tempfile
+        import tempfile
         from unittest import mock
 
         with tempfile.TemporaryDirectory(prefix="ds_fs_enospc_") as td:
@@ -250,6 +251,173 @@ class TestLargeProcessFailureIsolationAndResume(unittest.TestCase):
             resumed = eng2.continue_investigation(sess.investigation_id, adapter=ad)
             self.assertGreaterEqual(len(resumed.checks), committed_checks)
             self.assertGreaterEqual(len(resumed.ledger._records), committed_records)
+
+    def test_08_uncommitted_work_enospc_at_write_replace_fsync_and_real_resume(self):
+        """Priority 2: Genuinely uncommitted work + ENOSPC at write/fsync/replace boundaries + fresh-engine actual resume."""
+        import errno
+        import tempfile
+        from unittest import mock
+        from extractor.expert_diagnostic_engine import (
+            DurableCommitOutcome,
+            InvestigationPersistenceError,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ds_uncomm_enospc_") as td:
+            eng1 = ExpertDiagnosticEngine(corpus_dir=td)
+            ad1 = LocalTargetAdapter()
+            sess1 = eng1.start_investigation(
+                problem_statement="Process memory growing and threads stalling",
+                pid=os.getpid(),
+                adapter=ad1,
+                default_check_budget=False,
+            )
+            # 1. Advance through classify/assess/plan and execute an initial subset of recipes (leave remaining PENDING)
+            sess1.run_to_completion(max_steps=6)
+            inv_id = sess1.investigation_id
+            committed_path = os.path.join(td, "investigations", f"{inv_id}.json")
+            self.assertTrue(os.path.isfile(committed_path), "Initial partial commit must exist on disk")
+
+            with open(committed_path, "rb") as _f: committed_bytes_before = _f.read()
+            committed_executed_ids = {
+                c.recipe_id for c in sess1.checks
+                if str(c.status) not in ("CheckStatus.NOT_EXECUTED", "CheckStatus.SKIPPED", "NOT_EXECUTED", "SKIPPED")
+            }
+            committed_evidence_ids = {r.evidence_id for r in sess1.ledger._records}
+            pending_before = [s.recipe_id for s in sess1.plan.steps if s.status == "PENDING"]
+            self.assertGreaterEqual(len(committed_executed_ids), 1, "Must have >=1 committed executed recipe")
+            self.assertGreaterEqual(len(pending_before), 2, "Must have >=2 remaining PENDING recipes to test uncommitted work")
+
+            # 2. Execute additional independent recipes in memory WITHOUT committing to disk yet
+            sess1.state = "COLLECTING"
+            sess1.conclusion = None
+            sess1._step_collect_next()
+            sess1._step_collect_next()
+            uncommitted_executed_ids = {
+                c.recipe_id for c in sess1.checks
+                if str(c.status) not in ("CheckStatus.NOT_EXECUTED", "CheckStatus.SKIPPED", "NOT_EXECUTED", "SKIPPED")
+            } - committed_executed_ids
+            uncommitted_evidence_ids = {r.evidence_id for r in sess1.ledger._records} - committed_evidence_ids
+            self.assertGreaterEqual(
+                len(uncommitted_executed_ids), 1,
+                "Must generate genuinely uncommitted new recipe executions before injecting fault",
+            )
+            self.assertGreaterEqual(
+                len(uncommitted_evidence_ids), 1,
+                "Must generate genuinely uncommitted new evidence records before injecting fault",
+            )
+
+            # 3. Inject deterministic OS faults at all three persistence boundaries: write, fsync, os.replace
+            # (a) write() -> ENOSPC
+            write_fault = {"fired": False}
+            orig_fdopen = os.fdopen
+            def failing_write_fdopen(fd, *a, **kw):
+                fh = orig_fdopen(fd, *a, **kw)
+                orig_write = fh.write
+                def _fail_write(data):
+                    write_fault["fired"] = True
+                    raise OSError(errno.ENOSPC, "No space left on device (injected write ENOSPC)")
+                fh.write = _fail_write
+                return fh
+            with mock.patch("os.fdopen", side_effect=failing_write_fdopen):
+                with self.assertRaises(InvestigationPersistenceError) as ctx_w:
+                    sess1._save_to_disk()
+            self.assertTrue(write_fault["fired"])
+            self.assertEqual(ctx_w.exception.outcome, DurableCommitOutcome.NOT_COMMITTED)
+            with open(committed_path, "rb") as _f: self.assertEqual(_f.read(), committed_bytes_before)
+
+            # (b) os.fsync() -> EIO/ENOSPC
+            fsync_fault = {"fired": False}
+            def failing_fsync(fd):
+                fsync_fault["fired"] = True
+                raise OSError(errno.ENOSPC, "No space left on device (injected fsync ENOSPC)")
+            with mock.patch("os.fsync", side_effect=failing_fsync):
+                with self.assertRaises(InvestigationPersistenceError) as ctx_f:
+                    sess1._save_to_disk()
+            self.assertTrue(fsync_fault["fired"])
+            self.assertEqual(ctx_f.exception.outcome, DurableCommitOutcome.NOT_COMMITTED)
+            with open(committed_path, "rb") as _f: self.assertEqual(_f.read(), committed_bytes_before)
+
+            # (c) os.replace() -> ENOSPC
+            replace_fault = {"fired": False}
+            def failing_replace(src, dst):
+                replace_fault["fired"] = True
+                raise OSError(errno.ENOSPC, "No space left on device (injected replace ENOSPC)")
+            with mock.patch("os.replace", side_effect=failing_replace):
+                with self.assertRaises(InvestigationPersistenceError) as ctx_r:
+                    sess1._save_to_disk()
+            self.assertTrue(replace_fault["fired"])
+            self.assertEqual(ctx_r.exception.outcome, DurableCommitOutcome.NOT_COMMITTED)
+            with open(committed_path, "rb") as _f: self.assertEqual(_f.read(), committed_bytes_before)
+
+            # 4. Restart with a brand-new engine and verify exact last committed state (ZERO uncommitted leakage)
+            del sess1
+            del eng1
+            eng2 = ExpertDiagnosticEngine(corpus_dir=td)
+            rec = eng2.recover_session(inv_id)
+            self.assertIsNotNone(rec)
+            rec_evidence_ids = {r.evidence_id for r in rec.ledger._records}
+            self.assertEqual(rec_evidence_ids, committed_evidence_ids, "Uncommitted evidence must NOT appear after recovery")
+            self.assertTrue(rec_evidence_ids.isdisjoint(uncommitted_evidence_ids))
+            # Partial session with unfinished work must NOT fabricate HEALTHY
+            if rec.conclusion is not None:
+                self.assertNotEqual(str(getattr(rec.conclusion, "overall_verdict", "")).upper(), "HEALTHY")
+
+            # 5. Resume and prove previously unfinished eligible recipes ACTUALLY execute (new recipe IDs + new evidence IDs)
+            resumed = eng2.continue_investigation(inv_id, adapter=LocalTargetAdapter())
+            resumed_executed_ids = {
+                c.recipe_id for c in resumed.checks
+                if str(c.status) not in ("CheckStatus.NOT_EXECUTED", "CheckStatus.SKIPPED", "NOT_EXECUTED", "SKIPPED")
+            }
+            resumed_evidence_ids = {r.evidence_id for r in resumed.ledger._records}
+            newly_executed_recipes = resumed_executed_ids - committed_executed_ids
+            newly_admitted_evidence = resumed_evidence_ids - committed_evidence_ids
+            self.assertGreaterEqual(
+                len(newly_executed_recipes), 2,
+                f"Resume must actually execute previously unfinished recipes; newly_executed={newly_executed_recipes}",
+            )
+            self.assertGreaterEqual(
+                len(newly_admitted_evidence), 2,
+                "Resume must produce genuinely new evidence_ids beyond the committed snapshot",
+            )
+            self.assertTrue(committed_evidence_ids.issubset(resumed_evidence_ids))
+
+    def test_09_persistent_addr2line_worker_matches_oneshot_and_caches(self):
+        """Priority 5 regression: Persistent addr2line worker produces identical output to one-shot addr2line and survives respawn."""
+        import subprocess
+        import tempfile
+        from extractor.dwarf_indexer import _PersistentAddr2Line
+
+        # Compile a tiny C binary with -g
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_reg_") as td:
+            c_path = os.path.join(td, "sample.c")
+            bin_path = os.path.join(td, "sample")
+            with open(c_path, "w", encoding="utf-8") as f:
+                f.write("int leaf_fn(int x) { return x + 7; }\nint main(void) { return leaf_fn(1); }\n")
+            subprocess.check_call(["gcc", "-g", "-O0", c_path, "-o", bin_path])
+            nm_out = subprocess.check_output(["nm", "-n", bin_path], text=True)
+            pcs = [int(ln.split()[0], 16) for ln in nm_out.splitlines() if len(ln.split()) >= 3 and ln.split()[2] in ("leaf_fn", "main")]
+            self.assertGreaterEqual(len(pcs), 2)
+
+            worker = _PersistentAddr2Line(bin_path)
+            try:
+                for pc in pcs:
+                    got = worker.query(pc, timeout_s=10.0)
+                    oneshot = subprocess.check_output(
+                        ["addr2line", "-i", "-f", "-C", "-e", bin_path, f"0x{pc:x}"], text=True
+                    ).splitlines()
+                    self.assertEqual(got, oneshot)
+                # Unmapped PC should also return ['??', '??:0'] or ['??', '??:?'] cleanly without hanging
+                unmapped = worker.query(0xdeadbeef, timeout_s=5.0)
+                self.assertIsNotNone(unmapped)
+                self.assertEqual(unmapped[0], "??")
+                # Terminate underlying process and confirm automatic respawn succeeds
+                worker._proc.kill()
+                worker._proc.wait()
+                got_after_kill = worker.query(pcs[0], timeout_s=10.0)
+                self.assertIsNotNone(got_after_kill)
+                self.assertIn("leaf_fn", got_after_kill[0] + "main")
+            finally:
+                worker.close()
 
 if __name__ == "__main__":
     unittest.main()

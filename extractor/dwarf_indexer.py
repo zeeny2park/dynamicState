@@ -315,17 +315,28 @@ class DwarfIndex:
         path = os.path.abspath(path)  # never depend on the caller's cwd
         res: Optional[Dict[str, Any]] = None
         definitive = False  # only a completed addr2line run may be memoised; timeouts/OS errors must be retried
-        for timeout in (15, 60):
-            try:
-                proc = subprocess.run(["addr2line", "-i", "-f", "-C", "-e", path, f"0x{link_time_pc:x}"],
-                                      capture_output=True, text=True, timeout=timeout,
-                                      cwd=os.path.dirname(path) or None)
-            except subprocess.TimeoutExpired:
-                continue  # loaded host: retry once with a longer budget
-            except Exception:
+        out: Optional[List[str]] = None
+        try:
+            worker = _get_addr2line_worker(path)
+            out = worker.query(link_time_pc, timeout_s=15.0)
+            if out is not None:
+                definitive = True
+        except Exception:
+            out = None
+        if not definitive:
+            for timeout in (15, 60):
+                try:
+                    proc = subprocess.run(["addr2line", "-i", "-f", "-C", "-e", path, f"0x{link_time_pc:x}"],
+                                          capture_output=True, text=True, timeout=timeout,
+                                          cwd=os.path.dirname(path) or None)
+                except subprocess.TimeoutExpired:
+                    continue  # loaded host: retry once with a longer budget
+                except Exception:
+                    break
+                definitive = True
+                out = proc.stdout.splitlines() if proc.returncode == 0 else []
                 break
-            definitive = True
-            out = proc.stdout.splitlines() if proc.returncode == 0 else []
+        if definitive and out is not None:
             chain: List[Dict[str, Any]] = []
             for i in range(0, len(out) - 1, 2):
                 fn, loc = out[i].strip(), out[i + 1].strip()
@@ -366,7 +377,6 @@ class DwarfIndex:
 
                 res = {"file": chain[0]["file"], "line": chain[0]["line"], "path": chain[0]["path"],
                        "inlined_chain": chain}
-            break
         if definitive:
             cache[link_time_pc] = res
         return res
@@ -770,6 +780,162 @@ def _low_priority_preexec() -> None:
         os.nice(10)
     except Exception:
         pass
+
+# ---------------------------------------------------------------------------
+# Persistent thread-safe addr2line worker pool (avoids O(unique_PCs) cold
+# DWARF reloads on large >100K LOC debug binaries).
+# ---------------------------------------------------------------------------
+import atexit as _atexit
+import select as _select
+from collections import OrderedDict as _OrderedDict
+
+_ADDR2LINE_POOL_LOCK = threading.Lock()
+_ADDR2LINE_POOL: "_OrderedDict[str, _PersistentAddr2Line]" = _OrderedDict()
+_ADDR2LINE_POOL_MAX = 16
+
+
+class _PersistentAddr2Line:
+    """Thread-safe persistent ``addr2line -i -f -C -e <path>`` process for one ELF binary."""
+
+    def __init__(self, path: str) -> None:
+        self.path = os.path.abspath(path)
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._buf = bytearray()
+
+    def _start(self) -> Optional[subprocess.Popen]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._close_locked()
+        try:
+            self._proc = subprocess.Popen(
+                ["addr2line", "-i", "-f", "-C", "-e", self.path],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+                cwd=os.path.dirname(self.path) or None,
+                preexec_fn=_low_priority_preexec if hasattr(os, "nice") else None,
+            )
+            self._buf.clear()
+            return self._proc
+        except Exception:
+            self._proc = None
+            return None
+
+    def _close_locked(self) -> None:
+        p = self._proc
+        self._proc = None
+        self._buf.clear()
+        if p is not None:
+            try:
+                if p.stdin:
+                    p.stdin.close()
+            except Exception:
+                pass
+            try:
+                if p.stdout:
+                    p.stdout.close()
+            except Exception:
+                pass
+            try:
+                p.terminate()
+                p.wait(timeout=1.0)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _readline_timed(self, fd: int, deadline: float) -> Optional[str]:
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._buf[:nl + 1])
+                del self._buf[:nl + 1]
+                return line.decode("utf-8", errors="replace")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            try:
+                rlist, _, _ = _select.select([fd], [], [], rem)
+            except Exception:
+                return None
+            if not rlist:
+                return None
+            try:
+                chunk = os.read(fd, 4096)
+            except Exception:
+                return None
+            if not chunk:
+                return None
+            self._buf.extend(chunk)
+
+    def query(self, link_time_pc: int, timeout_s: float = 15.0) -> Optional[List[str]]:
+        """Return alternating [func, file:line, ...] lines for ``link_time_pc`` or None on failure."""
+        with self._lock:
+            proc = self._start()
+            if proc is None or proc.stdin is None or proc.stdout is None:
+                return None
+            try:
+                payload = f"0x{link_time_pc:x}\n0x0\n".encode("ascii")
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+            except Exception:
+                self._close_locked()
+                return None
+
+            fd = proc.stdout.fileno()
+            deadline = time.monotonic() + max(1.0, float(timeout_s))
+            out: List[str] = []
+            max_frames = 64
+            for _ in range(max_frames):
+                fn = self._readline_timed(fd, deadline)
+                if fn is None:
+                    self._close_locked()
+                    return None
+                loc = self._readline_timed(fd, deadline)
+                if loc is None:
+                    self._close_locked()
+                    return None
+                fn_s = fn.strip()
+                loc_s = loc.strip()
+                if out and fn_s == "??" and loc_s in ("??:0", "??:?"):
+                    return out
+                out.append(fn_s)
+                out.append(loc_s)
+            self._close_locked()
+            return None
+
+
+def _get_addr2line_worker(path: str) -> _PersistentAddr2Line:
+    abs_p = os.path.abspath(path)
+    with _ADDR2LINE_POOL_LOCK:
+        w = _ADDR2LINE_POOL.get(abs_p)
+        if w is not None:
+            _ADDR2LINE_POOL.move_to_end(abs_p)
+            return w
+        w = _PersistentAddr2Line(abs_p)
+        _ADDR2LINE_POOL[abs_p] = w
+        while len(_ADDR2LINE_POOL) > _ADDR2LINE_POOL_MAX:
+            _, evicted = _ADDR2LINE_POOL.popitem(last=False)
+            evicted.close()
+        return w
+
+
+def _shutdown_addr2line_pool() -> None:
+    with _ADDR2LINE_POOL_LOCK:
+        for w in list(_ADDR2LINE_POOL.values()):
+            w.close()
+        _ADDR2LINE_POOL.clear()
+
+
+_atexit.register(_shutdown_addr2line_pool)
+
 
 
 def _get_cfi_cache_key(path: str) -> Tuple[str, int, int, Optional[str]]:

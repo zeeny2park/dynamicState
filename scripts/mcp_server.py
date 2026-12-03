@@ -740,6 +740,8 @@ def runtime_get_investigation_conclusion(investigation_id: str) -> str:
             })
         if not session.conclusion:
             session.run_to_completion()
+        if getattr(session, "ledger", None) and hasattr(session.ledger, "validate_evidence_references"):
+            session.ledger.validate_evidence_references()
         conclusion_dict = asdict(session.conclusion) if session.conclusion else None
         return _format_watch_result({
             "success": True,

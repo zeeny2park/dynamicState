@@ -4831,6 +4831,19 @@ class AdaptiveInvestigationSession:
 
     def get_hypothesis_evidence(self, hypothesis_id: str) -> Dict[str, Any]:
         """Returns detailed supporting and contradicting evidence for a hypothesis."""
+        _ghe_idx = None
+        if self.ledger and hasattr(self.ledger, "validate_evidence_references"):
+            self.ledger.validate_evidence_references()
+            from .evidence_ledger import _build_record_index, resolve_nested_evidence_references
+            _ghe_idx = _build_record_index(self.ledger._records)
+
+        def _res(val: Any) -> Any:
+            if _ghe_idx is None or not isinstance(val, (dict, list)):
+                return val
+            return resolve_nested_evidence_references(
+                val, _ghe_idx, expected_session_id=self.ledger.session_id
+            )
+
         if not self.active_hypotheses and not self.rejected_hypotheses:
             self._step_analyze()
         for hyp in self.active_hypotheses + self.rejected_hypotheses:
@@ -4841,8 +4854,8 @@ class AdaptiveInvestigationSession:
                     "category": hyp.category,
                     "confidence": hyp.confidence,
                     "status": hyp.status,
-                    "supporting_evidence": hyp.supporting_evidence,
-                    "contradicting_evidence": hyp.contradicting_evidence,
+                    "supporting_evidence": _res(hyp.supporting_evidence),
+                    "contradicting_evidence": _res(hyp.contradicting_evidence),
                     "supporting_evidence_ids": hyp.supporting_evidence_ids,
                     "contradicting_evidence_ids": hyp.contradicting_evidence_ids,
                     "missing_evidence": hyp.missing_evidence,
@@ -5203,15 +5216,31 @@ class AdaptiveInvestigationSession:
                     epistemic_level="probable_cause",
                 ))
 
+        _rep_ref_index = None
+        if self.ledger and hasattr(self.ledger, "validate_evidence_references"):
+            self.ledger.validate_evidence_references()
+            from .evidence_ledger import _build_record_index, resolve_nested_evidence_references
+            _rep_ref_index = _build_record_index(self.ledger._records)
+
+        def _resolve_report_val(val: Any) -> Any:
+            if _rep_ref_index is None or not isinstance(val, (dict, list)):
+                return val
+            return resolve_nested_evidence_references(
+                val,
+                _rep_ref_index,
+                expected_session_id=self.ledger.session_id,
+            )
+
         for ev in self.collected_evidence:
             if ev.get("finding") and ev.get("evidence_id") in eligible_evidence_ids:
+                _obs_val = _resolve_report_val(ev.get("observed_value"))
                 findings_sec.observed_symptoms.append(FindingRecord(
                     finding_id=f"SYM_{ev.get('evidence_id')}",
                     severity="LOW",
                     classification=CLASSIFICATION_OBSERVED_SYMPTOM,
                     problem_description=ev.get("finding", ""),
                     affected_entity=ev.get("symbol") or str(ev.get("address")),
-                    observed_behavior=(str(json.loads(json.dumps(ev.get("observed_value"), default=str))) if isinstance(ev.get("observed_value"), (dict, list)) else str(ev.get("observed_value"))),
+                    observed_behavior=(str(json.loads(json.dumps(_obs_val, default=str))) if isinstance(_obs_val, (dict, list)) else str(_obs_val)),
                     supporting_evidence_ids=[ev.get("evidence_id", "")],
                     verification_status="OBSERVED",
                     epistemic_level="observation",
@@ -5286,8 +5315,8 @@ class AdaptiveInvestigationSession:
                 timestamp=rec.collection_timestamp,
                 duration_sec=rec_dur,
                 provenance_class=rec.provenance_class,
-                raw_observation=rec.raw_observation if rec.raw_observation is not None else rec.observed_value,
-                normalized_observation=rec.normalized_observation if rec.normalized_observation is not None else rec.observed_value,
+                raw_observation=_resolve_report_val(rec.raw_observation if rec.raw_observation is not None else rec.observed_value),
+                normalized_observation=_resolve_report_val(rec.normalized_observation if rec.normalized_observation is not None else rec.observed_value),
                 correlated_source=corr,
                 associated_checks=assoc_checks,
                 associated_hypotheses=assoc_hyps,

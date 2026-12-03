@@ -555,5 +555,117 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
         resolved_wide = resolve_nested_evidence_references(wide, {"ev_a": rec_a}, expected_session_id="sess_z")
         self.assertEqual(resolved_wide["k_999"], {"val": 1})
 
+    def test_09_mcp_report_json_and_followup_consumers_after_fresh_recovery(self):
+        """Priority 3: End-to-end MCP, report, JSON, and follow-up consumer checks after fresh recovery."""
+        import tempfile
+        import scripts.mcp_server as mcp_server
+        from extractor.diagnostic_recipes import RecipeEvaluationResult
+        from extractor.expert_diagnostic_engine import ExpertDiagnosticEngine
+        from extractor.target_adapter import LocalTargetAdapter
+
+        large_obs = {
+            "threads": [{"tid": 3000 + i, "stack": [f"f_{i}_{j}" for j in range(8)]} for i in range(50)],
+            "snapshot_tag": "mcp_consumer_parity_check",
+        }
+        with tempfile.TemporaryDirectory(prefix="ds_mcp_cons_") as td:
+            eng1 = ExpertDiagnosticEngine(corpus_dir=td)
+            ad1 = LocalTargetAdapter()
+            sess1 = eng1.start_investigation(
+                problem_statement="Process deadlocked / hung across worker threads",
+                pid=os.getpid(),
+                adapter=ad1,
+                default_check_budget=False,
+            )
+            orig_collect = sess1.evidence_provider.collect_for_recipe
+            def multi_collect(recipe, *a, **kw):
+                res = orig_collect(recipe, *a, **kw)
+                if getattr(recipe, "recipe_id", "") == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS":
+                    if isinstance(res, tuple) and len(res) >= 1 and isinstance(res[0], dict):
+                        m = dict(res[0]); m.update(large_obs)
+                        return (m,) + res[1:]
+                return res
+            sess1.evidence_provider.collect_for_recipe = multi_collect
+
+            orig_eval = sess1.recipe_registry.evaluate_recipe
+            def multi_eval(recipe, obs, *a, **kw):
+                if getattr(recipe, "recipe_id", "") == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS":
+                    return RecipeEvaluationResult(
+                        recipe_id=recipe.recipe_id,
+                        status="FAIL",
+                        confidence=0.92,
+                        confidence_basis="DEADLOCK_CYCLE_VERIFIED",
+                        supporting_facts=[
+                            "Thread alpha (tid 3001) blocked on g_mtx_a",
+                            "Thread beta (tid 3002) blocked on g_mtx_b",
+                            "Thread gamma (tid 3003) waiting on gate",
+                        ],
+                        contradicting_facts=[],
+                        details={"finding_category": "DEADLOCK_INDICATORS", "blocked_count": 3},
+                    )
+                return orig_eval(recipe, obs, *a, **kw)
+            sess1.recipe_registry.evaluate_recipe = multi_eval
+            sess1 = eng1.continue_investigation(sess1.investigation_id, adapter=ad1)
+            inv_id = sess1.investigation_id
+            primary_id = next(
+                r.evidence_id for r in sess1.ledger._records
+                if r.source == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS" and not r.parent_evidence_ids
+            )
+            hyp_id = sess1.active_hypotheses[0].hypothesis_id if sess1.active_hypotheses else None
+            self.assertIsNotNone(hyp_id)
+
+            # Destroy engine and bind a fresh recovered engine to MCP runtime
+            del sess1, eng1
+            eng2 = ExpertDiagnosticEngine(corpus_dir=td)
+            rec = eng2.recover_session(inv_id)
+            self.assertIsNotNone(rec)
+
+            orig_rt_eng = mcp_server.runtime.expert_diagnostic_engine
+            mcp_server.runtime.expert_diagnostic_engine = eng2
+            try:
+                # 1. MCP JSON report, Markdown report, conclusion, hypothesis evidence, inspect
+                rep_json_out = json.loads(mcp_server.runtime_get_investigation_report(inv_id, format="json"))
+                rep_md_out = json.loads(mcp_server.runtime_get_investigation_report(inv_id, format="markdown"))
+                concl_out = json.loads(mcp_server.runtime_get_investigation_conclusion(inv_id))
+                hyp_out = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, hyp_id))
+                insp_out = json.loads(mcp_server.runtime_inspect_investigation(inv_id))
+
+                self.assertTrue(rep_json_out["success"])
+                self.assertTrue(rep_md_out["success"])
+                self.assertTrue(concl_out["success"])
+                self.assertTrue(hyp_out["success"])
+                self.assertTrue(insp_out["success"])
+
+                # No unresolved _ref_evidence_id markers leaked into user-facing markdown or report observations
+                self.assertNotIn("_ref_evidence_id", str(rep_md_out["report"]))
+                for ev in rep_json_out["report"]["section_g_evidence_and_provenance"].get("evidence_entries") or rep_json_out["report"]["section_g_evidence_and_provenance"].get("evidence_items") or []:
+                    self.assertNotIn("_ref_evidence_id", str(ev.get("observation", "")))
+                self.assertNotIn("_ref_evidence_id", json.dumps(hyp_out.get("supporting_evidence", [])))
+
+                # Report and MCP conclusion agree on verdict/sufficiency
+                self.assertEqual(
+                    rep_json_out["report"]["section_a_executive_summary"]["overall_result"],
+                    concl_out["conclusion"]["overall_verdict"],
+                )
+
+                # Follow-up continue_investigation after recovery succeeds cleanly
+                followup_sess = eng2.continue_investigation(inv_id, adapter=LocalTargetAdapter())
+                followup_sess.ledger.validate_evidence_references()
+
+                # 2. Mutate primary parent record to REJECTED -> ALL MCP consumers MUST fail closed!
+                primary_rec = next(r for r in followup_sess.ledger._records if r.evidence_id == primary_id)
+                primary_rec.admission_state = EvidenceAdmissionState.REJECTED
+
+                rep_fail = json.loads(mcp_server.runtime_get_investigation_report(inv_id, format="json"))
+                concl_fail = json.loads(mcp_server.runtime_get_investigation_conclusion(inv_id))
+                hyp_fail = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, hyp_id))
+
+                self.assertFalse(rep_fail["success"], "MCP report must fail closed on REJECTED parent evidence")
+                self.assertFalse(concl_fail["success"], "MCP conclusion must fail closed on REJECTED parent evidence")
+                self.assertFalse(hyp_fail["success"], "MCP hypothesis evidence must fail closed on REJECTED parent evidence")
+                self.assertIn("STALE_OR_UNADMITTED_EVIDENCE_REFERENCE", concl_fail.get("error", ""))
+                self.assertIn("STALE_OR_UNADMITTED_EVIDENCE_REFERENCE", hyp_fail.get("error", ""))
+            finally:
+                mcp_server.runtime.expert_diagnostic_engine = orig_rt_eng
+
 if __name__ == "__main__":
     unittest.main()
