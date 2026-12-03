@@ -667,5 +667,105 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
             finally:
                 mcp_server.runtime.expert_diagnostic_engine = orig_rt_eng
 
+    def test_10_competing_hypotheses_section_f_and_verify_hypothesis_parity_after_recovery(self):
+        """P1: Active, rejected, and competing hypotheses return equivalent resolved evidence before/after recovery with zero marker leaks."""
+        import tempfile
+        from extractor.diagnostic_recipes import RecipeEvaluationResult
+        from extractor.expert_diagnostic_engine import ExpertDiagnosticEngine
+        from extractor.target_adapter import LocalTargetAdapter
+
+        large_obs = {
+            "threads": [{"tid": 4000 + i, "stack": [f"frame_{i}_{j}" for j in range(10)]} for i in range(60)],
+            "marker_tag": "competing_hyp_section_f_parity",
+        }
+        with tempfile.TemporaryDirectory(prefix="ds_comp_f_") as td:
+            eng1 = ExpertDiagnosticEngine(corpus_dir=td)
+            ad1 = LocalTargetAdapter()
+            sess1 = eng1.start_investigation(
+                problem_statement="Process deadlocked / hung across worker threads",
+                pid=os.getpid(),
+                adapter=ad1,
+                default_check_budget=False,
+            )
+            orig_collect = sess1.evidence_provider.collect_for_recipe
+            def multi_collect(recipe, *a, **kw):
+                res = orig_collect(recipe, *a, **kw)
+                if getattr(recipe, "recipe_id", "") == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS":
+                    if isinstance(res, tuple) and len(res) >= 1 and isinstance(res[0], dict):
+                        m = dict(res[0]); m.update(large_obs)
+                        return (m,) + res[1:]
+                return res
+            sess1.evidence_provider.collect_for_recipe = multi_collect
+
+            orig_eval = sess1.recipe_registry.evaluate_recipe
+            def multi_eval(recipe, obs, *a, **kw):
+                if getattr(recipe, "recipe_id", "") == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS":
+                    return RecipeEvaluationResult(
+                        recipe_id=recipe.recipe_id,
+                        status="FAIL",
+                        confidence=0.92,
+                        confidence_basis="DEADLOCK_CYCLE_VERIFIED",
+                        supporting_facts=[
+                            "Thread alpha (tid 4001) blocked on mtx_1",
+                            "Thread beta (tid 4002) blocked on mtx_2",
+                        ],
+                        contradicting_facts=[],
+                        details={"finding_category": "DEADLOCK_INDICATORS", "blocked_count": 2},
+                    )
+                return orig_eval(recipe, obs, *a, **kw)
+            sess1.recipe_registry.evaluate_recipe = multi_eval
+            sess1 = eng1.continue_investigation(sess1.investigation_id, adapter=ad1)
+            inv_id = sess1.investigation_id
+
+            # Snapshot pre-recovery outputs for active, rejected, competing hypotheses and Section F/G
+            all_h_ids = [h.hypothesis_id for h in (sess1.active_hypotheses + sess1.rejected_hypotheses)]
+            comp_ids = [ch.hypothesis_id for ch in sess1.competing_hypotheses]
+            self.assertTrue(all_h_ids, "Expected active/rejected hypotheses")
+            self.assertTrue(comp_ids, "Expected competing hypotheses")
+
+            pre_ghe = {hid: sess1.get_hypothesis_evidence(hid) for hid in (all_h_ids[:2] + comp_ids[:2])}
+            pre_vf = {cid: sess1.verify_hypothesis(cid) for cid in comp_ids[:2]}
+            pre_rep = sess1.build_diagnostic_report().to_dict()
+            # Assert ZERO raw _ref_evidence_id markers anywhere in report JSON (Section E, F, G)
+            self.assertNotIn("_ref_evidence_id", json.dumps(pre_rep, default=str))
+            self.assertNotIn("_ref_evidence_id", json.dumps(pre_ghe, default=str))
+            self.assertNotIn("_ref_evidence_id", json.dumps(pre_vf, default=str))
+
+            # Destroy engine and recover in a brand-new engine
+            primary_id = next(
+                r.evidence_id for r in sess1.ledger._records
+                if r.source == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS" and not r.parent_evidence_ids
+            )
+            del sess1, eng1
+            eng2 = ExpertDiagnosticEngine(corpus_dir=td)
+            rec = eng2.recover_session(inv_id)
+            self.assertIsNotNone(rec)
+
+            post_ghe = {hid: rec.get_hypothesis_evidence(hid) for hid in (all_h_ids[:2] + comp_ids[:2])}
+            post_vf = {cid: rec.verify_hypothesis(cid) for cid in comp_ids[:2]}
+            post_rep = rec.build_diagnostic_report().to_dict()
+
+            self.assertNotIn("_ref_evidence_id", json.dumps(post_rep, default=str))
+            self.assertNotIn("_ref_evidence_id", json.dumps(post_ghe, default=str))
+            self.assertNotIn("_ref_evidence_id", json.dumps(post_vf, default=str))
+
+            # Verify pre/post recovery parity on hypothesis statuses and supporting evidence IDs
+            for hid in pre_ghe:
+                self.assertEqual(pre_ghe[hid].get("status"), post_ghe[hid].get("status"))
+                self.assertEqual(
+                    pre_ghe[hid].get("supporting_evidence_ids"),
+                    post_ghe[hid].get("supporting_evidence_ids"),
+                )
+            for cid in pre_vf:
+                self.assertEqual(pre_vf[cid].get("status"), post_vf[cid].get("status"))
+
+            # Mutating primary record to REJECTED must fail closed in verify_hypothesis & get_hypothesis_evidence (competing)
+            prim = next(r for r in rec.ledger._records if r.evidence_id == primary_id)
+            prim.admission_state = EvidenceAdmissionState.REJECTED
+            with self.assertRaisesRegex(ValueError, "STALE_OR_UNADMITTED_EVIDENCE_REFERENCE"):
+                rec.get_hypothesis_evidence(comp_ids[0])
+            with self.assertRaisesRegex(ValueError, "STALE_OR_UNADMITTED_EVIDENCE_REFERENCE"):
+                rec.verify_hypothesis(comp_ids[0])
+
 if __name__ == "__main__":
     unittest.main()

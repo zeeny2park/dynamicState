@@ -3528,11 +3528,22 @@ class AdaptiveInvestigationSession:
 
             consumed_step_ev_ids.append(ev_id)
             is_derived_step = bool(i > 0 and primary_step_ev_id and isinstance(obs_data, dict))
+            _prim_rec_for_ref = (
+                self.ledger.get_authoritative_record(primary_step_ev_id)
+                if (is_derived_step and self.ledger is not None)
+                else None
+            )
+            _prim_details_for_ref = getattr(_prim_rec_for_ref, "details", None)
             if is_derived_step:
                 step_ev_details = {
                     k: (
                         {"_ref_evidence_id": primary_step_ev_id, "_ref_field": f"details.{k}"}
-                        if isinstance(v, (dict, list)) and len(v) > 8
+                        if (
+                            isinstance(v, (dict, list))
+                            and len(v) > 8
+                            and isinstance(_prim_details_for_ref, dict)
+                            and k in _prim_details_for_ref
+                        )
                         else v
                     )
                     for k, v in eval_result.details.items()
@@ -4829,20 +4840,83 @@ class AdaptiveInvestigationSession:
                     break
         return self.step()
 
+    def _resolve_compact_for_consumer(self, val: Any, *, _index: Optional[Dict[str, Any]] = None, compact_large_refs: bool = True) -> Any:
+        """Resolve compact {'_ref_evidence_id': ...} markers fail-closed for user-facing consumers.
+
+        When ``compact_large_refs=True`` and a reference resolves to a large dict/list (>4096 chars),
+        validates the reference fail-closed via ``resolve_evidence_reference`` and returns a clean,
+        non-marker summary referencing ``derived_from_evidence_id`` so reports/MCP responses never
+        leak raw ``_ref_evidence_id`` markers AND never duplicate multi-MB observations N times.
+        """
+        if self.ledger is None or not isinstance(val, (dict, list)):
+            return val
+        from .evidence_ledger import (
+            _build_record_index,
+            is_evidence_reference,
+            resolve_evidence_reference,
+        )
+        idx = _index if _index is not None else _build_record_index(self.ledger._records)
+        sid = self.ledger.session_id
+
+        def _walk(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                if is_evidence_reference(obj):
+                    resolved = resolve_evidence_reference(obj, idx, expected_session_id=sid)
+                    if compact_large_refs and isinstance(resolved, (dict, list)):
+                        try:
+                            s = json.dumps(resolved, default=str)
+                        except Exception:
+                            s = str(resolved)
+                        if len(s) > 4096:
+                            summary: Dict[str, Any] = {
+                                "derived_from_evidence_id": str(obj.get("_ref_evidence_id")),
+                                "resolved_field": str(obj.get("_ref_field") or "raw_observation"),
+                                "resolved_size_bytes": len(s),
+                            }
+                            if obj.get("recipe_id"):
+                                summary["recipe_id"] = str(obj["recipe_id"])
+                            if isinstance(resolved, dict):
+                                summary["resolved_keys"] = list(resolved.keys())[:20]
+                            return summary
+                    return resolved
+                # Fast zero-copy check: only rebuild dict if any child changed
+                changed = False
+                new_d = None
+                for k, v in obj.items():
+                    if isinstance(v, (dict, list)):
+                        rv = _walk(v)
+                        if rv is not v:
+                            if new_d is None:
+                                new_d = dict(obj)
+                            new_d[k] = rv
+                            changed = True
+                return new_d if changed else obj
+            if isinstance(obj, list):
+                changed = False
+                new_l = None
+                for i, item in enumerate(obj):
+                    if isinstance(item, (dict, list)):
+                        ri = _walk(item)
+                        if ri is not item:
+                            if new_l is None:
+                                new_l = list(obj)
+                            new_l[i] = ri
+                            changed = True
+                return new_l if changed else obj
+            return obj
+
+        return _walk(val)
+
     def get_hypothesis_evidence(self, hypothesis_id: str) -> Dict[str, Any]:
         """Returns detailed supporting and contradicting evidence for a hypothesis."""
         _ghe_idx = None
         if self.ledger and hasattr(self.ledger, "validate_evidence_references"):
             self.ledger.validate_evidence_references()
-            from .evidence_ledger import _build_record_index, resolve_nested_evidence_references
+            from .evidence_ledger import _build_record_index
             _ghe_idx = _build_record_index(self.ledger._records)
 
         def _res(val: Any) -> Any:
-            if _ghe_idx is None or not isinstance(val, (dict, list)):
-                return val
-            return resolve_nested_evidence_references(
-                val, _ghe_idx, expected_session_id=self.ledger.session_id
-            )
+            return self._resolve_compact_for_consumer(val, _index=_ghe_idx, compact_large_refs=True)
 
         if not self.active_hypotheses and not self.rejected_hypotheses:
             self._step_analyze()
@@ -4860,7 +4934,7 @@ class AdaptiveInvestigationSession:
                     "contradicting_evidence_ids": hyp.contradicting_evidence_ids,
                     "missing_evidence": hyp.missing_evidence,
                     "verification_criteria": hyp.verification_criteria,
-                    "verification_results": hyp.verification_execution_results,
+                    "verification_results": _res(hyp.verification_execution_results),
                 }
         for ch in self.competing_hypotheses:
             if ch.hypothesis_id == hypothesis_id:
@@ -4871,17 +4945,26 @@ class AdaptiveInvestigationSession:
                     "category": ch.category,
                     "confidence": ch.confidence,
                     "status": ch.status,
-                    "supporting_evidence": ch.supporting_observations,
-                    "contradicting_evidence": ch.contradicting_observations,
+                    "supporting_evidence": _res(ch.supporting_observations),
+                    "contradicting_evidence": _res(ch.contradicting_observations),
                     "supporting_evidence_ids": ch.supporting_evidence_ids,
                     "contradicting_evidence_ids": ch.contradicting_evidence_ids,
                     "missing_evidence": ch.missing_evidence,
-                    "decision_trace": ch.decision_trace,
+                    "decision_trace": _res(ch.decision_trace),
                 }
         return {"error": f"Hypothesis '{hypothesis_id}' not found in investigation {self.investigation_id}"}
 
     def verify_hypothesis(self, hypothesis_id: str) -> Dict[str, Any]:
         """Executes deterministic verification for a specific hypothesis across active, rejected, and competing hypotheses."""
+        _vf_idx = None
+        if self.ledger and hasattr(self.ledger, "validate_evidence_references"):
+            self.ledger.validate_evidence_references()
+            from .evidence_ledger import _build_record_index
+            _vf_idx = _build_record_index(self.ledger._records)
+
+        def _res(val: Any) -> Any:
+            return self._resolve_compact_for_consumer(val, _index=_vf_idx, compact_large_refs=True)
+
         if not self.active_hypotheses:
             self._step_analyze()
         for hyp in self.active_hypotheses + self.rejected_hypotheses:
@@ -4890,7 +4973,7 @@ class AdaptiveInvestigationSession:
                 res["supporting_evidence_ids"] = list(hyp.supporting_evidence_ids)
                 res["contradicting_evidence_ids"] = list(hyp.contradicting_evidence_ids)
                 res["missing_evidence"] = list(hyp.missing_evidence)
-                return res
+                return _res(res)
         for ch in self.competing_hypotheses:
             if ch.hypothesis_id == hypothesis_id:
                 verdict_status = ch.evaluate_verdict(ledger=self.ledger)
@@ -4904,8 +4987,8 @@ class AdaptiveInvestigationSession:
                     "unverified_evidence_ids": list(ch.unverified_evidence_ids),
                     "rejected_evidence_reasons": dict(ch.rejected_evidence_reasons),
                     "independent_root_sources": sorted(ch.get_independent_root_sources(ledger=self.ledger)),
-                    "decision_trace": dict(ch.decision_trace),
-                    "verification_results": list(ch.verification_results),
+                    "decision_trace": _res(dict(ch.decision_trace)),
+                    "verification_results": _res(list(ch.verification_results)),
                 }
         return {"error": f"Hypothesis '{hypothesis_id}' not found"}
 
@@ -5219,17 +5302,11 @@ class AdaptiveInvestigationSession:
         _rep_ref_index = None
         if self.ledger and hasattr(self.ledger, "validate_evidence_references"):
             self.ledger.validate_evidence_references()
-            from .evidence_ledger import _build_record_index, resolve_nested_evidence_references
+            from .evidence_ledger import _build_record_index
             _rep_ref_index = _build_record_index(self.ledger._records)
 
         def _resolve_report_val(val: Any) -> Any:
-            if _rep_ref_index is None or not isinstance(val, (dict, list)):
-                return val
-            return resolve_nested_evidence_references(
-                val,
-                _rep_ref_index,
-                expected_session_id=self.ledger.session_id,
-            )
+            return self._resolve_compact_for_consumer(val, _index=_rep_ref_index, compact_large_refs=True)
 
         for ev in self.collected_evidence:
             if ev.get("finding") and ev.get("evidence_id") in eligible_evidence_ids:
@@ -5258,7 +5335,7 @@ class AdaptiveInvestigationSession:
 
         for ch in self.competing_hypotheses:
             ch.evaluate_verdict(ledger=self.ledger)
-            comp_dicts.append(ch.to_dict())
+            comp_dicts.append(_resolve_report_val(ch.to_dict()))
             if ch.primary_rule_audit:
                 prim_rules_eval.append(dict(ch.primary_rule_audit))
             rej_ev_map.update(ch.rejected_evidence_reasons)
@@ -5275,7 +5352,7 @@ class AdaptiveInvestigationSession:
             leading_hypothesis_id=self.active_hypotheses[0].hypothesis_id if self.active_hypotheses else (
                 self.competing_hypotheses[0].hypothesis_id if self.competing_hypotheses else None
             ),
-            hypotheses=[h.to_dict() for h in all_hyps] if all_hyps else comp_dicts,
+            hypotheses=[_resolve_report_val(h.to_dict()) for h in all_hyps] if all_hyps else comp_dicts,
             ranking_rationale="Ranked by verification status, confidence score, and net supporting vs counter-evidence without double-counting.",
             eliminated_alternatives=[
                 {"hypothesis_id": rh.hypothesis_id, "rationale": rh.confidence_basis}
@@ -5317,7 +5394,7 @@ class AdaptiveInvestigationSession:
                 provenance_class=rec.provenance_class,
                 raw_observation=_resolve_report_val(rec.raw_observation if rec.raw_observation is not None else rec.observed_value),
                 normalized_observation=_resolve_report_val(rec.normalized_observation if rec.normalized_observation is not None else rec.observed_value),
-                correlated_source=corr,
+                correlated_source=_resolve_report_val(corr),
                 associated_checks=assoc_checks,
                 associated_hypotheses=assoc_hyps,
                 parent_evidence_ids=p_ids,

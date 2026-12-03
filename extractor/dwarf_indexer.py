@@ -309,16 +309,22 @@ class DwarfIndex:
         path = self.artifact_path
         if link_time_pc <= 0 or not path or not os.path.isfile(path):
             return None
+        path = os.path.abspath(path)  # never depend on the caller's cwd
+        cur_ident = _stat_file_identity(path, known_build_id=getattr(self, "build_id", None))
+        prev_ident = self.__dict__.get("_line_cache_ident")
+        if cur_ident is not None and prev_ident is not None and cur_ident[:5] != prev_ident[:5]:
+            self.__dict__["_line_cache"] = {}
+        if cur_ident is not None:
+            self.__dict__["_line_cache_ident"] = cur_ident
         cache = self.__dict__.setdefault("_line_cache", {})
         if link_time_pc in cache:
             return cache[link_time_pc]
-        path = os.path.abspath(path)  # never depend on the caller's cwd
         res: Optional[Dict[str, Any]] = None
         definitive = False  # only a completed addr2line run may be memoised; timeouts/OS errors must be retried
         out: Optional[List[str]] = None
         try:
-            worker = _get_addr2line_worker(path)
-            out = worker.query(link_time_pc, timeout_s=15.0)
+            worker = _get_addr2line_worker(path, build_id=getattr(self, "build_id", None))
+            out = worker.query(link_time_pc, timeout_s=15.0) if worker is not None else None
             if out is not None:
                 definitive = True
         except Exception:
@@ -784,32 +790,70 @@ def _low_priority_preexec() -> None:
 # ---------------------------------------------------------------------------
 # Persistent thread-safe addr2line worker pool (avoids O(unique_PCs) cold
 # DWARF reloads on large >100K LOC debug binaries).
+# Keyed by full file identity (abspath, dev, ino, size, mtime_ns, build_id)
+# with eviction-safe in-flight refcounting and unambiguous '-a' sentinel framing.
 # ---------------------------------------------------------------------------
 import atexit as _atexit
 import select as _select
 from collections import OrderedDict as _OrderedDict
 
 _ADDR2LINE_POOL_LOCK = threading.Lock()
-_ADDR2LINE_POOL: "_OrderedDict[str, _PersistentAddr2Line]" = _OrderedDict()
+_ADDR2LINE_POOL: "_OrderedDict[Tuple[str, int, int, int, int, str], _PersistentAddr2Line]" = _OrderedDict()
+_ADDR2LINE_BUILD_ID_CACHE: "_OrderedDict[Tuple[str, int, int, int, int], str]" = _OrderedDict()
 _ADDR2LINE_POOL_MAX = 16
+_ADDR2LINE_MAX_RESPONSE_BYTES = 65536
+
+
+def _stat_file_identity(path: str, known_build_id: Optional[str] = None) -> Optional[Tuple[str, int, int, int, int, str]]:
+    """Return (abs_path, dev, ino, size, mtime_ns, build_id) for ``path`` or None if unreadable."""
+    abs_p = os.path.abspath(path)
+    try:
+        st = os.stat(abs_p)
+    except OSError:
+        return None
+    stat_key = (abs_p, int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+    bid = str(known_build_id or "").strip().lower()
+    if not bid:
+        with _ADDR2LINE_POOL_LOCK:
+            cached = _ADDR2LINE_BUILD_ID_CACHE.get(stat_key)
+        if cached is not None:
+            bid = cached
+        else:
+            try:
+                from .debug_image import inspect_elf
+                bid = str(getattr(inspect_elf(abs_p), "build_id", "") or "").strip().lower()
+            except Exception:
+                bid = ""
+            with _ADDR2LINE_POOL_LOCK:
+                _ADDR2LINE_BUILD_ID_CACHE[stat_key] = bid
+                while len(_ADDR2LINE_BUILD_ID_CACHE) > 256:
+                    _ADDR2LINE_BUILD_ID_CACHE.popitem(last=False)
+    return (abs_p, stat_key[1], stat_key[2], stat_key[3], stat_key[4], bid)
 
 
 class _PersistentAddr2Line:
-    """Thread-safe persistent ``addr2line -i -f -C -e <path>`` process for one ELF binary."""
+    """Thread-safe persistent ``addr2line -a -i -f -C -e <path>`` process for one exact ELF identity."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, file_identity: Optional[Tuple[str, int, int, int, int, str]] = None) -> None:
         self.path = os.path.abspath(path)
+        self.file_identity = file_identity or _stat_file_identity(self.path)
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self._buf = bytearray()
+        self._in_flight = 0
+        self._retired = False
+        self.restart_count = 0
 
-    def _start(self) -> Optional[subprocess.Popen]:
+    def _start_locked(self) -> Optional[subprocess.Popen]:
+        if self._retired:
+            return None
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
+        was_running = self._proc is not None
         self._close_locked()
         try:
             self._proc = subprocess.Popen(
-                ["addr2line", "-i", "-f", "-C", "-e", self.path],
+                ["addr2line", "-a", "-i", "-f", "-C", "-e", self.path],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -818,6 +862,8 @@ class _PersistentAddr2Line:
                 preexec_fn=_low_priority_preexec if hasattr(os, "nice") else None,
             )
             self._buf.clear()
+            if was_running:
+                self.restart_count += 1
             return self._proc
         except Exception:
             self._proc = None
@@ -847,17 +893,27 @@ class _PersistentAddr2Line:
                 except Exception:
                     pass
 
-    def close(self) -> None:
+    def retire(self) -> None:
+        """Mark worker retired; close immediately if idle, else when last in-flight query finishes."""
         with self._lock:
-            self._close_locked()
+            self._retired = True
+            if self._in_flight == 0:
+                self._close_locked()
 
-    def _readline_timed(self, fd: int, deadline: float) -> Optional[str]:
+    def close(self) -> None:
+        self.retire()
+
+    def _readline_timed(self, fd: int, deadline: float, max_bytes: int) -> Optional[str]:
         while True:
             nl = self._buf.find(b"\n")
             if nl != -1:
+                if nl + 1 > max_bytes:
+                    return None
                 line = bytes(self._buf[:nl + 1])
                 del self._buf[:nl + 1]
                 return line.decode("utf-8", errors="replace")
+            if len(self._buf) > max_bytes:
+                return None
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return None
@@ -875,63 +931,130 @@ class _PersistentAddr2Line:
                 return None
             self._buf.extend(chunk)
 
+    def _matches_disk_identity(self) -> bool:
+        if self.file_identity is None:
+            return True
+        cur = _stat_file_identity(self.path)
+        if cur is None:
+            return False
+        # Compare dev, ino, size, mtime_ns (and build_id if both non-empty)
+        if cur[:5] != self.file_identity[:5]:
+            return False
+        if cur[5] and self.file_identity[5] and cur[5] != self.file_identity[5]:
+            return False
+        return True
+
     def query(self, link_time_pc: int, timeout_s: float = 15.0) -> Optional[List[str]]:
         """Return alternating [func, file:line, ...] lines for ``link_time_pc`` or None on failure."""
+        if not self._matches_disk_identity():
+            self.retire()
+            return None
         with self._lock:
-            proc = self._start()
-            if proc is None or proc.stdin is None or proc.stdout is None:
+            if self._retired:
                 return None
+            self._in_flight += 1
             try:
-                payload = f"0x{link_time_pc:x}\n0x0\n".encode("ascii")
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            except Exception:
+                proc = self._start_locked()
+                if proc is None or proc.stdin is None or proc.stdout is None:
+                    return None
+                try:
+                    payload = f"0x{link_time_pc:x}\n0x0\n".encode("ascii")
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                except Exception:
+                    self._close_locked()
+                    return None
+
+                fd = proc.stdout.fileno()
+                deadline = time.monotonic() + max(0.5, float(timeout_s))
+                budget = _ADDR2LINE_MAX_RESPONSE_BYTES
+
+                # 1. Read echoed address header line for link_time_pc
+                hdr = self._readline_timed(fd, deadline, budget)
+                if hdr is None:
+                    self._close_locked()
+                    return None
+                budget -= len(hdr)
+                hdr_s = hdr.strip()
+                try:
+                    if not hdr_s.lower().startswith("0x") or int(hdr_s, 16) != int(link_time_pc):
+                        self._close_locked()
+                        return None
+                except ValueError:
+                    self._close_locked()
+                    return None
+
+                # 2. Read (func, file:line) pairs until unambiguous '0x0...' sentinel address header
+                out: List[str] = []
+                max_frames = 64
+                for _ in range(max_frames):
+                    line1 = self._readline_timed(fd, deadline, budget)
+                    if line1 is None:
+                        self._close_locked()
+                        return None
+                    budget -= len(line1)
+                    l1_s = line1.strip()
+                    # Check for sentinel address header (0x0000000000000000 or 0x00000000)
+                    if l1_s.lower().startswith("0x"):
+                        try:
+                            if int(l1_s, 16) == 0:
+                                # Consume sentinel's 2 output lines ('??', '??:0')
+                                s_fn = self._readline_timed(fd, deadline, budget)
+                                s_loc = self._readline_timed(fd, deadline, budget)
+                                if s_fn is None or s_loc is None:
+                                    self._close_locked()
+                                    return None
+                                return out
+                        except ValueError:
+                            pass
+                    line2 = self._readline_timed(fd, deadline, budget)
+                    if line2 is None:
+                        self._close_locked()
+                        return None
+                    budget -= len(line2)
+                    out.append(l1_s)
+                    out.append(line2.strip())
                 self._close_locked()
                 return None
-
-            fd = proc.stdout.fileno()
-            deadline = time.monotonic() + max(1.0, float(timeout_s))
-            out: List[str] = []
-            max_frames = 64
-            for _ in range(max_frames):
-                fn = self._readline_timed(fd, deadline)
-                if fn is None:
+            finally:
+                self._in_flight -= 1
+                if self._retired and self._in_flight == 0:
                     self._close_locked()
-                    return None
-                loc = self._readline_timed(fd, deadline)
-                if loc is None:
-                    self._close_locked()
-                    return None
-                fn_s = fn.strip()
-                loc_s = loc.strip()
-                if out and fn_s == "??" and loc_s in ("??:0", "??:?"):
-                    return out
-                out.append(fn_s)
-                out.append(loc_s)
-            self._close_locked()
-            return None
 
 
-def _get_addr2line_worker(path: str) -> _PersistentAddr2Line:
-    abs_p = os.path.abspath(path)
+def _get_addr2line_worker(path: str, build_id: Optional[str] = None) -> Optional[_PersistentAddr2Line]:
+    ident = _stat_file_identity(path, known_build_id=build_id)
+    if ident is None:
+        return None
+    abs_p = ident[0]
+    evicted_workers: List[_PersistentAddr2Line] = []
     with _ADDR2LINE_POOL_LOCK:
-        w = _ADDR2LINE_POOL.get(abs_p)
-        if w is not None:
-            _ADDR2LINE_POOL.move_to_end(abs_p)
-            return w
-        w = _PersistentAddr2Line(abs_p)
-        _ADDR2LINE_POOL[abs_p] = w
-        while len(_ADDR2LINE_POOL) > _ADDR2LINE_POOL_MAX:
-            _, evicted = _ADDR2LINE_POOL.popitem(last=False)
-            evicted.close()
-        return w
+        # Retire any stale workers registered at the same path with a different file/build identity
+        stale_keys = [k for k in list(_ADDR2LINE_POOL.keys()) if k[0] == abs_p and k != ident]
+        for sk in stale_keys:
+            evicted_workers.append(_ADDR2LINE_POOL.pop(sk))
+        w = _ADDR2LINE_POOL.get(ident)
+        if w is not None and not w._retired:
+            _ADDR2LINE_POOL.move_to_end(ident)
+            worker = w
+        else:
+            worker = _PersistentAddr2Line(abs_p, file_identity=ident)
+            _ADDR2LINE_POOL[ident] = worker
+            while len(_ADDR2LINE_POOL) > _ADDR2LINE_POOL_MAX:
+                _, evicted = _ADDR2LINE_POOL.popitem(last=False)
+                evicted_workers.append(evicted)
+    for ew in evicted_workers:
+        ew.retire()
+    return worker
 
 
 def _shutdown_addr2line_pool() -> None:
     with _ADDR2LINE_POOL_LOCK:
-        for w in list(_ADDR2LINE_POOL.values()):
-            w.close()
+        workers = list(_ADDR2LINE_POOL.values())
         _ADDR2LINE_POOL.clear()
+        _ADDR2LINE_BUILD_ID_CACHE.clear()
+    for w in workers:
+        w.retire()
 
 
 _atexit.register(_shutdown_addr2line_pool)

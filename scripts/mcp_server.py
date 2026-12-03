@@ -743,6 +743,8 @@ def runtime_get_investigation_conclusion(investigation_id: str) -> str:
         if getattr(session, "ledger", None) and hasattr(session.ledger, "validate_evidence_references"):
             session.ledger.validate_evidence_references()
         conclusion_dict = asdict(session.conclusion) if session.conclusion else None
+        if conclusion_dict is not None and hasattr(session, "_resolve_compact_for_consumer"):
+            conclusion_dict = session._resolve_compact_for_consumer(conclusion_dict, compact_large_refs=True)
         return _format_watch_result({
             "success": True,
             "investigation_id": investigation_id,
