@@ -553,5 +553,54 @@ class TestPersistentAddr2LineLifecycle(unittest.TestCase):
             self.assertIsNotNone(final_res)
             self.assertIn("t12_v2.c", final_res["file"])
 
+
+    def test_13_cache_hit_race_and_no_stale_known_build_id_fallback(self):
+        """P1: ELF replacement during cache-hit window must never return stale cached line;
+        inspect_elf() failure must never fall back to caller's stale known_build_id."""
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_t13_") as td:
+            v1 = _compile_c(td, "t13_v1", "int fn_t13(int x){return x+10;}\nint main(void){return fn_t13(1);}\n")
+            v2 = _compile_c(td, "t13_v2", "int pad_t13(int a){return a+40;}\nint fn_t13(int x){return pad_t13(x);}\nint main(void){return fn_t13(2);}\n")
+            target = os.path.join(td, "app_t13")
+            shutil.copy2(v1, target)
+            pc1 = _symbol_pc(target, "fn_t13")
+
+            idx = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            # Warm cache with v1
+            res1 = idx.resolve_source_line(pc1)
+            self.assertIsNotNone(res1)
+            self.assertIn("t13_v1.c", res1["file"])
+
+            # Deterministic cache-hit race: swap ELF to v2 right after cache hit, before post-hit validation
+            swapped = {"done": False}
+            def _swap_on_hit():
+                if not swapped["done"]:
+                    swapped["done"] = True
+                    tmp = os.path.join(td, "app_t13.new")
+                    shutil.copy2(v2, tmp)
+                    os.replace(tmp, target)
+
+            idx.__dict__["_on_cache_hit"] = _swap_on_hit
+            res_after_swap = idx.resolve_source_line(pc1)
+            self.assertTrue(swapped["done"])
+            # Must NOT return stale t13_v1.c result
+            if res_after_swap is not None:
+                self.assertNotIn("t13_v1.c", res_after_swap.get("file", ""))
+
+            # inspect_elf() failure must NOT fall back to caller's stale known_build_id
+            from extractor import dwarf_indexer as di
+            with di._ADDR2LINE_POOL_LOCK:
+                di._ADDR2LINE_BUILD_ID_CACHE.clear()
+            with mock.patch("extractor.debug_image.inspect_elf", side_effect=RuntimeError("boom")):
+                ident = di._stat_file_identity(target, known_build_id="deadbeef12345678")
+            self.assertIsNotNone(ident)
+            self.assertEqual(ident[7], "", "Failed inspect_elf must not adopt stale known_build_id")
+            # And failed lookup must not pollute _ADDR2LINE_BUILD_ID_CACHE
+            with di._ADDR2LINE_POOL_LOCK:
+                self.assertNotIn(ident[:7], di._ADDR2LINE_BUILD_ID_CACHE)
+
 if __name__ == "__main__":
     unittest.main()

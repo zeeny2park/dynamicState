@@ -465,16 +465,16 @@ jobs:
         if: always()
         run: |
           make -C target/collector clean >/dev/null 2>&1 || true
-          rm -rf diagnosis-accuracy
+          rm -rf diagnosis-accuracy /tmp/diagnosis-accuracy
           mkdir -p /tmp/diagnosis-accuracy
+          git status --short || true
           python3 benchmarks/diagnosis_accuracy/run_benchmark.py --output /tmp/diagnosis-accuracy/results.json
-          mkdir -p diagnosis-accuracy
-          cp /tmp/diagnosis-accuracy/results.json diagnosis-accuracy/results.json
+          git status --short || true
 
       - name: Upload diagnosis accuracy results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: diagnosis-accuracy-results
-          path: diagnosis-accuracy/
+          path: /tmp/diagnosis-accuracy/
           if-no-files-found: warn

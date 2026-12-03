@@ -1197,10 +1197,15 @@ class HeapWalker:
                             break
                 else:
                     hbase = top & ~(layout.heap_max_size - 1)
+                    if hbase < a < hbase + 4096:
+                        # Non-main arena's first heap begins with heap_info + malloc_state, then chunks
+                        first_ch = (a + layout.ms_size + 15) & ~15
+                    else:
+                        first_ch = hbase + (layout.heap_info_size or 48)
                     for m in self._maps:
                         ms, me = _map_bounds(m)
                         if ms <= top < me and "w" in (m.get("permissions") or ""):
-                            seg_bounds = (max(ms, hbase + layout.heap_info_size), me)
+                            seg_bounds = (max(ms, first_ch), me)
                             break
 
                 if seg_bounds is not None:

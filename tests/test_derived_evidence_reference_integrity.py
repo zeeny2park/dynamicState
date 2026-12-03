@@ -952,6 +952,7 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
                 pre_cmp_act = json.loads(mcp_server.runtime_compare_hypotheses(inv_id, [active_id] + ([rejected_id] if rejected_id else [])))
                 pre_comp_ev = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, comp_ids[0]))
                 pre_rej_ev = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, rejected_id)) if rejected_id else None
+                pre_concl = json.loads(mcp_server.runtime_get_investigation_conclusion(inv_id))
 
                 self.assertTrue(pre_cmp_comp["success"])
                 self.assertTrue(pre_cmp_act["success"])
@@ -969,6 +970,7 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
                 post_cmp_act = json.loads(mcp_server.runtime_compare_hypotheses(inv_id, [active_id] + ([rejected_id] if rejected_id else [])))
                 post_comp_ev = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, comp_ids[0]))
                 post_rej_ev = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, rejected_id)) if rejected_id else None
+                post_concl = json.loads(mcp_server.runtime_get_investigation_conclusion(inv_id))
 
                 # Full semantic parity beyond compared_count: ranked hypotheses, rationale, evidence, verification_results, decision_trace
                 self.assertEqual(pre_cmp_comp.get("leading_hypothesis_id"), post_cmp_comp.get("leading_hypothesis_id"))
@@ -985,7 +987,12 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
                     self.assertEqual(pre_rej_ev.get("contradicting_evidence_ids"), post_rej_ev.get("contradicting_evidence_ids"))
                     self.assertEqual(pre_rej_ev.get("verification_results"), post_rej_ev.get("verification_results"))
 
-                for payload in (post_cmp_comp, post_cmp_act, post_comp_ev, post_rej_ev):
+                # Full conclusion pre/post semantic parity
+                self.assertTrue(pre_concl["success"])
+                self.assertTrue(post_concl["success"])
+                self.assertEqual(pre_concl.get("conclusion"), post_concl.get("conclusion"))
+
+                for payload in (post_cmp_comp, post_cmp_act, post_comp_ev, post_rej_ev, post_concl):
                     if payload is not None:
                         self.assertNotIn("_ref_evidence_id", json.dumps(payload))
 
@@ -997,6 +1004,8 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
                     self.assertFalse(fail_rej["success"], "Rejected hypothesis MCP call must fail closed when parent is REJECTED")
                 fail_cmp = json.loads(mcp_server.runtime_compare_hypotheses(inv_id, comp_ids))
                 self.assertFalse(fail_cmp["success"])
+                fail_concl = json.loads(mcp_server.runtime_get_investigation_conclusion(inv_id))
+                self.assertFalse(fail_concl["success"], "Conclusion MCP call must fail closed when parent is REJECTED")
             finally:
                 mcp_server.runtime.expert_diagnostic_engine = orig_rt
 

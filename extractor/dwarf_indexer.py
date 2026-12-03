@@ -317,6 +317,7 @@ class DwarfIndex:
         on_before_fallback = self.__dict__.get("_on_before_fallback")
         on_during_fallback = self.__dict__.get("_on_during_fallback")
         on_before_cache = self.__dict__.get("_on_before_cache")
+        on_cache_hit = self.__dict__.get("_on_cache_hit")
         max_retries = int(self.__dict__.get("_addr2line_max_retries", _ADDR2LINE_MAX_RETRIES))
 
         res: Optional[Dict[str, Any]] = None
@@ -336,7 +337,20 @@ class DwarfIndex:
                 self.__dict__["_line_cache_ident"] = ident_before
                 cache = self.__dict__.setdefault("_line_cache", {})
                 if link_time_pc in cache:
-                    return cache[link_time_pc]
+                    cached_val = cache[link_time_pc]
+                else:
+                    cached_val = _CACHE_MISS_SENTINEL
+            if cached_val is not _CACHE_MISS_SENTINEL:
+                if callable(on_cache_hit):
+                    on_cache_hit()
+                ident_post_hit = _stat_file_identity(path, known_build_id=known_bid)
+                if ident_post_hit == ident_before:
+                    return cached_val
+                with cache_lock:
+                    self.__dict__["_line_cache"] = {}
+                    if ident_post_hit is not None:
+                        self.__dict__["_line_cache_ident"] = ident_post_hit
+                continue  # ELF replaced during cache-hit window -> discard & retry
 
             # 1. Persistent worker attempt
             worker = None
@@ -913,6 +927,7 @@ _ADDR2LINE_FP_SLICE_BYTES = 4096
 
 
 _ADDR2LINE_MAX_RETRIES = 3
+_CACHE_MISS_SENTINEL = object()
 
 
 def _fast_elf_content_fingerprint_fd(f: Any, file_size: int) -> Optional[str]:
@@ -975,11 +990,14 @@ def _stat_file_identity(path: str, known_build_id: Optional[str] = None) -> Opti
         if cached is not None:
             return (stat_key[0], stat_key[1], stat_key[2], stat_key[3], stat_key[4], stat_key[5], stat_key[6], cached)
 
+        bid_verified = False
         try:
             from .debug_image import inspect_elf
             bid = str(getattr(inspect_elf(abs_p), "build_id", "") or "").strip().lower()
+            bid_verified = True
         except Exception:
-            bid = str(known_build_id or "").strip().lower()
+            # Never fall back to caller's potentially stale known_build_id on inspect_elf failure
+            bid = ""
 
         # Verify disk stat did not change while inspect_elf() read the Build ID note
         try:
@@ -995,10 +1013,11 @@ def _stat_file_identity(path: str, known_build_id: Optional[str] = None) -> Opti
         ):
             continue  # generation changed during Build ID extraction; retry cleanly
 
-        with _ADDR2LINE_POOL_LOCK:
-            _ADDR2LINE_BUILD_ID_CACHE[stat_key] = bid
-            while len(_ADDR2LINE_BUILD_ID_CACHE) > 256:
-                _ADDR2LINE_BUILD_ID_CACHE.popitem(last=False)
+        if bid_verified:
+            with _ADDR2LINE_POOL_LOCK:
+                _ADDR2LINE_BUILD_ID_CACHE[stat_key] = bid
+                while len(_ADDR2LINE_BUILD_ID_CACHE) > 256:
+                    _ADDR2LINE_BUILD_ID_CACHE.popitem(last=False)
         return (stat_key[0], stat_key[1], stat_key[2], stat_key[3], stat_key[4], stat_key[5], stat_key[6], bid)
     return None
 
