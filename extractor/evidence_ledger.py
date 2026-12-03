@@ -340,6 +340,182 @@ def strip_sensitive_session_secrets(obj: Any) -> Any:
     return obj
 
 
+
+_UNADMITTED_REFERENCE_STATES = frozenset({"REJECTED", "QUARANTINED", "FAILED", "STALE", "INVALID", "UNVERIFIED"})
+
+
+def is_evidence_reference(obj: Any) -> bool:
+    """Returns True if obj is a canonical derived-evidence reference marker."""
+    return (
+        isinstance(obj, dict)
+        and isinstance(obj.get("_ref_evidence_id"), str)
+        and bool(obj["_ref_evidence_id"].strip())
+    )
+
+
+def _lookup_evidence_record(evidence_id: str, ledger_or_records: Any) -> Optional[Any]:
+    if ledger_or_records is None:
+        return None
+    if hasattr(ledger_or_records, "get_record"):
+        rec = ledger_or_records.get_record(evidence_id)
+        if rec is not None:
+            return rec
+    if hasattr(ledger_or_records, "_records"):
+        for r in getattr(ledger_or_records, "_records", []):
+            if getattr(r, "evidence_id", None) == evidence_id:
+                return r
+    if isinstance(ledger_or_records, dict):
+        return ledger_or_records.get(evidence_id)
+    if isinstance(ledger_or_records, (list, tuple)):
+        for r in ledger_or_records:
+            rid = r.get("evidence_id") if isinstance(r, dict) else getattr(r, "evidence_id", None)
+            if rid == evidence_id:
+                return r
+    return None
+
+
+def _extract_field_from_record(rec: Any, field_path: Optional[str]) -> Any:
+    if isinstance(rec, dict):
+        details = rec.get("details") if isinstance(rec.get("details"), dict) else {}
+    else:
+        details = rec.details if isinstance(getattr(rec, "details", None), dict) else {}
+
+    if not field_path:
+        if "raw_observation" in details:
+            return details["raw_observation"]
+        if isinstance(rec, dict):
+            return rec.get("raw_observation", rec.get("observation"))
+        return getattr(rec, "observation", None)
+
+    if field_path.startswith("details."):
+        sub = field_path[len("details."):]
+        if sub in details:
+            return details[sub]
+        raise ValueError(f"UNRESOLVED_EVIDENCE_REFERENCE: field '{field_path}' missing on referenced record")
+
+    if field_path in ("raw_observation", "observed_value", "normalized_observation"):
+        if field_path in details:
+            return details[field_path]
+        if isinstance(rec, dict) and field_path in rec:
+            return rec[field_path]
+        if field_path == "raw_observation":
+            return rec.get("observation") if isinstance(rec, dict) else getattr(rec, "observation", None)
+        raise ValueError(f"UNRESOLVED_EVIDENCE_REFERENCE: field '{field_path}' missing on referenced record")
+
+    if field_path in details:
+        return details[field_path]
+    if isinstance(rec, dict) and field_path in rec:
+        return rec[field_path]
+    if hasattr(rec, field_path):
+        return getattr(rec, field_path)
+    raise ValueError(f"UNRESOLVED_EVIDENCE_REFERENCE: field '{field_path}' missing on referenced record")
+
+
+def resolve_evidence_reference(
+    ref_obj: Any,
+    ledger_or_records: Any,
+    *,
+    expected_session_id: Optional[str] = None,
+    default_field: Optional[str] = None,
+    _visited: Optional[Set[str]] = None,
+) -> Any:
+    """Resolve a canonical {'_ref_evidence_id': ...} marker fail-closed against authoritative records.
+
+    Rejects missing targets, reference cycles, cross-session references, and stale/unadmitted targets.
+    """
+    if not is_evidence_reference(ref_obj):
+        return ref_obj
+    target_id = ref_obj["_ref_evidence_id"].strip()
+    visited = set(_visited or ())
+    if target_id in visited:
+        raise ValueError(f"CYCLIC_EVIDENCE_REFERENCE: cycle detected at '{target_id}'")
+    visited.add(target_id)
+
+    target = _lookup_evidence_record(target_id, ledger_or_records)
+    if target is None:
+        raise ValueError(f"UNRESOLVED_EVIDENCE_REFERENCE: referenced evidence_id '{target_id}' not found")
+
+    target_sid = target.get("session_id") if isinstance(target, dict) else getattr(target, "session_id", None)
+    if expected_session_id and target_sid and str(target_sid) != str(expected_session_id):
+        raise ValueError(
+            f"CROSS_SESSION_EVIDENCE_REFERENCE: '{target_id}' belongs to session '{target_sid}', "
+            f"expected '{expected_session_id}'"
+        )
+
+    raw_state = target.get("admission_state") if isinstance(target, dict) else getattr(target, "admission_state", None)
+    if raw_state is not None:
+        state_str = getattr(raw_state, "value", str(raw_state)).upper()
+        if state_str in _UNADMITTED_REFERENCE_STATES:
+            raise ValueError(
+                f"STALE_OR_UNADMITTED_EVIDENCE_REFERENCE: '{target_id}' has disallowed admission_state '{state_str}'"
+            )
+
+    field_path = ref_obj.get("_ref_field") or default_field
+    resolved = _extract_field_from_record(target, field_path)
+    if is_evidence_reference(resolved):
+        return resolve_evidence_reference(
+            resolved,
+            ledger_or_records,
+            expected_session_id=expected_session_id,
+            default_field=field_path,
+            _visited=visited,
+        )
+    return resolved
+
+
+def resolve_nested_evidence_references(
+    obj: Any,
+    ledger_or_records: Any,
+    *,
+    expected_session_id: Optional[str] = None,
+    _visited: Optional[Set[str]] = None,
+) -> Any:
+    """Recursively resolve all canonical {'_ref_evidence_id': ...} markers in a serialized payload."""
+    if is_evidence_reference(obj):
+        resolved = resolve_evidence_reference(
+            obj,
+            ledger_or_records,
+            expected_session_id=expected_session_id,
+            _visited=_visited,
+        )
+        next_visited = set(_visited or ())
+        next_visited.add(obj["_ref_evidence_id"].strip())
+        return resolve_nested_evidence_references(
+            resolved,
+            ledger_or_records,
+            expected_session_id=expected_session_id,
+            _visited=next_visited,
+        )
+    if isinstance(obj, dict):
+        return {
+            k: resolve_nested_evidence_references(
+                v, ledger_or_records, expected_session_id=expected_session_id, _visited=_visited
+            )
+            if isinstance(v, _SECRET_STRIP_CONTAINERS)
+            else v
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [
+            resolve_nested_evidence_references(
+                e, ledger_or_records, expected_session_id=expected_session_id, _visited=_visited
+            )
+            if isinstance(e, _SECRET_STRIP_CONTAINERS)
+            else e
+            for e in obj
+        ]
+    if isinstance(obj, tuple):
+        return tuple(
+            resolve_nested_evidence_references(
+                e, ledger_or_records, expected_session_id=expected_session_id, _visited=_visited
+            )
+            if isinstance(e, _SECRET_STRIP_CONTAINERS)
+            else e
+            for e in obj
+        )
+    return obj
+
+
 def canonicalize_receipt_value(val: Any) -> str:
     """Canonicalize values using RFC 8785 canonical JSON string.
     
@@ -2629,6 +2805,42 @@ class EvidenceLedger:
                 return True
             return False
 
+    def resolve_record_references(self, evidence_id: str) -> Dict[str, Any]:
+        """Return a fully reconstructed dictionary for evidence_id with all _ref_evidence_id markers resolved."""
+        rec = _lookup_evidence_record(evidence_id, self)
+        if rec is None:
+            raise ValueError(f"UNRESOLVED_EVIDENCE_REFERENCE: evidence_id '{evidence_id}' not found in ledger")
+        raw_dict = rec.to_dict()
+        return resolve_nested_evidence_references(
+            raw_dict,
+            self,
+            expected_session_id=rec.session_id or self.session_id,
+            _visited={evidence_id},
+        )
+
+    def validate_evidence_references(self) -> None:
+        """Fail-closed validation that every _ref_evidence_id in every ledger record resolves cleanly."""
+        for rec in self._records:
+            expected_sid = rec.session_id or self.session_id
+            stack: List[Any] = [rec.details, rec.provenance, rec.observation]
+            while stack:
+                cur = stack.pop()
+                if is_evidence_reference(cur):
+                    resolve_evidence_reference(
+                        cur,
+                        self,
+                        expected_session_id=expected_sid,
+                        _visited={rec.evidence_id},
+                    )
+                elif isinstance(cur, dict):
+                    for v in cur.values():
+                        if isinstance(v, _SECRET_STRIP_CONTAINERS):
+                            stack.append(v)
+                elif isinstance(cur, (list, tuple)):
+                    for e in cur:
+                        if isinstance(e, _SECRET_STRIP_CONTAINERS):
+                            stack.append(e)
+
     def to_dict(self) -> Dict[str, Any]:
         """Serialize full ledger to dictionary."""
         # Each record's to_dict() already strips sensitive session secrets; strip only non-record metadata
@@ -2893,6 +3105,7 @@ class EvidenceLedger:
             except ImportError:
                 ledger.trust_store = None
 
+        ledger.validate_evidence_references()
         return ledger
 
     @classmethod

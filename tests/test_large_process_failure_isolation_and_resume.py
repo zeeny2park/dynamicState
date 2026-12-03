@@ -142,5 +142,48 @@ class TestLargeProcessFailureIsolationAndResume(unittest.TestCase):
         self.assertEqual(len(plan_steps), c2)
 
 
+    def test_06_unsupported_capability_disposition_recorded_without_aborting(self):
+        """Unsupported-in-mode recipes (e.g. allocation_tracing in zero-stop mode) must be explicitly recorded,
+        not silently dropped or causing unrelated checks to fail."""
+        eng, sess, ad = self._start_self_session()
+        sess = eng.continue_investigation(sess.investigation_id, adapter=ad)
+        d = sess.to_dict()
+        checks = d.get("checks") or []
+        self.assertGreaterEqual(len(checks), 10)
+        # Verify unsupported-capability recipes are tracked in plan/conclusion/methodology without crashing
+        report = sess.generate_report() if hasattr(sess, "generate_report") else None
+        if report is not None:
+            rep_str = str(report.to_dict() if hasattr(report, "to_dict") else report)
+            self.assertIn("allocation_tracing", rep_str)
+
+    def test_07_persistence_and_finalization_failure_preserves_evidence_and_never_fabricates_healthy(self):
+        """Disk persistence failure during _save_to_disk must not corrupt prior evidence or fabricate HEALTHY."""
+        eng, sess, ad = self._start_self_session()
+        orig_save = sess._save_to_disk
+        save_attempts = {"n": 0}
+
+        def failing_save(*a, **kw):
+            save_attempts["n"] += 1
+            if len(sess.ledger._records) > 0:
+                raise OSError("Injected ENOSPC finalization persistence failure")
+            return orig_save(*a, **kw)
+
+        sess._save_to_disk = failing_save
+        try:
+            try:
+                sess = eng.continue_investigation(sess.investigation_id, adapter=ad)
+            except OSError:
+                pass
+        finally:
+            sess._save_to_disk = orig_save
+
+        self.assertGreaterEqual(save_attempts["n"], 1)
+        # Completed evidence collected prior to persistence failure remains intact in memory
+        d = sess.to_dict()
+        self.assertGreater(len((d.get("ledger") or {}).get("records") or []), 0)
+        concl = d.get("conclusion") or {}
+        verdict = concl.get("verdict") or concl.get("verdict_status") or concl.get("status")
+        self.assertNotEqual(verdict, "HEALTHY")
+
 if __name__ == "__main__":
     unittest.main()

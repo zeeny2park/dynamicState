@@ -3493,18 +3493,24 @@ class AdaptiveInvestigationSession:
             else:
                 ev_id = f"ev_{uuid.uuid4().hex[:12]}"
                 prov_class = eff_step_prov
+                is_derived_step = bool(i > 0 and primary_step_ev_id and isinstance(obs_data, dict))
                 step_raw_obs = (
-                    {"_ref_evidence_id": primary_step_ev_id, "recipe_id": recipe.recipe_id}
-                    if (i > 0 and primary_step_ev_id and isinstance(obs_data, dict))
+                    {"_ref_evidence_id": primary_step_ev_id, "_ref_field": "raw_observation", "recipe_id": recipe.recipe_id}
+                    if is_derived_step
                     else obs_data
+                )
+                step_obs_val = (
+                    {"_ref_evidence_id": primary_step_ev_id, "_ref_field": "observed_value", "recipe_id": recipe.recipe_id}
+                    if (is_derived_step and isinstance(obs_actual_val, (dict, list)) and len(obs_actual_val) > 8)
+                    else obs_actual_val
                 )
                 matching_rec = RuntimeEvidenceRecord(
                     evidence_id=ev_id,
                     collection_method=recipe.recipe_id,
                     target_pid=self.pid,
-                    observed_value=obs_actual_val,
+                    observed_value=step_obs_val,
                     raw_observation=step_raw_obs,
-                    normalized_observation=obs_actual_val,
+                    normalized_observation=step_obs_val,
                     provenance_class=prov_class,
                 )
                 self.collected_evidence_records.append(matching_rec)
@@ -3521,10 +3527,11 @@ class AdaptiveInvestigationSession:
                     matching_rec.raw_details["derived_from"] = primary_step_ev_id
 
             consumed_step_ev_ids.append(ev_id)
-            if i > 0 and primary_step_ev_id:
+            is_derived_step = bool(i > 0 and primary_step_ev_id and isinstance(obs_data, dict))
+            if is_derived_step:
                 step_ev_details = {
                     k: (
-                        {"_ref_evidence_id": primary_step_ev_id}
+                        {"_ref_evidence_id": primary_step_ev_id, "_ref_field": f"details.{k}"}
                         if isinstance(v, (dict, list)) and len(v) > 8
                         else v
                     )
@@ -3536,6 +3543,8 @@ class AdaptiveInvestigationSession:
             if eff_parents:
                 step_ev_details["derived_from"] = eff_parents[0]
 
+            # Build full payload for correlation & typed_evidence extraction first so semantic output
+            # is identical to pre-deduplication; then compact bulky duplicate fields on derived records.
             ev_payload = {
                 "evidence_id": ev_id,
                 # The observed rule decides the category (e.g. a runaway thread is PROCESS_INSTABILITY, not a
@@ -3550,11 +3559,7 @@ class AdaptiveInvestigationSession:
                 "address": obs_data.get("address") or obs_data.get("faulting_address"),
                 "symbol": obs_data.get("pointer_name") or obs_data.get("variable_name"),
                 "observed_value": obs_actual_val,
-                "raw_observation": (
-                    {"_ref_evidence_id": primary_step_ev_id, "recipe_id": recipe.recipe_id}
-                    if (i > 0 and primary_step_ev_id and isinstance(obs_data, dict))
-                    else obs_data
-                ),
+                "raw_observation": obs_data,
                 "normalized_observation": obs_actual_val,
                 "provenance_class": prov_class,
                 **({"parent_evidence_ids": eff_parents} if eff_parents else {}),
@@ -3569,6 +3574,32 @@ class AdaptiveInvestigationSession:
                 if hasattr(self, "perf_tracker"):
                     self.perf_tracker.metrics.correlation_s += max(0.0, time.monotonic() - _t_corr0)
             enriched_ev = attach_typed_evidence({**ev_payload, "correlation": correlated, "step_id": step.step_id})
+            if is_derived_step:
+                enriched_ev["raw_observation"] = {
+                    "_ref_evidence_id": primary_step_ev_id,
+                    "_ref_field": "raw_observation",
+                    "recipe_id": recipe.recipe_id,
+                }
+                if isinstance(enriched_ev.get("observed_value"), (dict, list)) and len(enriched_ev["observed_value"]) > 8:
+                    enriched_ev["observed_value"] = {
+                        "_ref_evidence_id": primary_step_ev_id,
+                        "_ref_field": "observed_value",
+                        "recipe_id": recipe.recipe_id,
+                    }
+                if isinstance(enriched_ev.get("normalized_observation"), (dict, list)) and len(enriched_ev["normalized_observation"]) > 8:
+                    enriched_ev["normalized_observation"] = {
+                        "_ref_evidence_id": primary_step_ev_id,
+                        "_ref_field": "normalized_observation",
+                        "recipe_id": recipe.recipe_id,
+                    }
+                if isinstance(enriched_ev.get("correlation"), dict) and isinstance(enriched_ev["correlation"].get("value"), (dict, list)) and len(enriched_ev["correlation"]["value"]) > 8:
+                    corr_compact = dict(enriched_ev["correlation"])
+                    corr_compact["value"] = {
+                        "_ref_evidence_id": primary_step_ev_id,
+                        "_ref_field": "observed_value",
+                        "recipe_id": recipe.recipe_id,
+                    }
+                    enriched_ev["correlation"] = corr_compact
 
             ledger_status = self._record_authoritative_evidence_in_ledger(
                 ev_id=ev_id,
@@ -5270,6 +5301,8 @@ class AdaptiveInvestigationSession:
             if rec.evidence_id not in eligible_evidence_ids
         }
         sec_g_rejected.update(rej_ev_map)
+        if self.ledger and hasattr(self.ledger, "validate_evidence_references"):
+            self.ledger.validate_evidence_references()
         sec_g = EvidenceAndProvenanceSection(
             evidence_count=len(ev_entries),
             evidence_records=ev_entries,
