@@ -143,32 +143,49 @@ class TestLargeProcessFailureIsolationAndResume(unittest.TestCase):
 
 
     def test_06_unsupported_capability_disposition_recorded_without_aborting(self):
-        """Unsupported-in-mode recipes must carry explicit structured disposition (kind/capability/reason),
-        not merely appear as raw text, and must not abort unrelated checks."""
-        eng, sess, ad = self._start_self_session()
-        sess = eng.continue_investigation(sess.investigation_id, adapter=ad)
-        d = sess.to_dict()
-        checks = d.get("checks") or []
-        self.assertGreaterEqual(len(checks), 10)
+        """Assert exact structured schema of unsupported-in-mode dispositions (kind, capability, reason, recipe_ids)
+        and verify unsupported recipes are never marked PASS while eligible checks complete."""
+        from extractor.expert_diagnostic_engine import diagnose
 
-        # Assert structured unsupported-capability disposition on the report's section_h / not_covered metadata
-        report = sess.build_diagnostic_report()
-        rep_dict = report.to_dict() if hasattr(report, "to_dict") else report
-        sec_h = rep_dict.get("section_h_limitations_and_unverified") or {}
-        # Assert exact structured unsupported_capabilities / unexecuted_checks disposition in section_h
-        unsup = sec_h.get("unsupported_capabilities") or []
-        unexec = sec_h.get("unexecuted_checks") or []
-        self.assertGreater(len(unsup) + len(unexec), 0, f"Expected structured unsupported_capabilities/unexecuted_checks in section_h: {sec_h}")
-        self.assertIsInstance(unsup, list)
-        self.assertGreater(len(unsup), 0, f"Expected non-empty structured unsupported_capabilities: {sec_h}")
-        self.assertTrue(all(isinstance(item, (str, dict)) and bool(item) for item in unsup))
+        res = diagnose(
+            pid=os.getpid(),
+            symptom="Process deadlocked / hung",
+        )
+        not_covered = list(getattr(res, "not_covered", []) or [])
+        unsup_entries = [
+            entry for entry in not_covered
+            if isinstance(entry, dict) and entry.get("kind") == "unsupported_in_mode"
+        ]
+        self.assertGreater(len(unsup_entries), 0, f"Expected structured unsupported_in_mode entries in not_covered: {not_covered}")
+
+        executed_checks = list(getattr(res, "checks_run", None) or getattr(res, "checks", None) or [])
+        passed_ids = {
+            (c.get("recipe_id") if isinstance(c, dict) else getattr(c, "recipe_id", None))
+            for c in executed_checks
+            if str(c.get("status") if isinstance(c, dict) else getattr(c, "status", "")).upper() == "PASS"
+        }
+        self.assertGreaterEqual(len(executed_checks), 10, "Eligible checks must continue despite unsupported capabilities")
+
+        for entry in unsup_entries:
+            self.assertEqual(entry.get("kind"), "unsupported_in_mode")
+            self.assertIsInstance(entry.get("capability"), str)
+            self.assertTrue(entry["capability"].strip())
+            self.assertIsInstance(entry.get("reason"), str)
+            self.assertTrue(entry["reason"].strip())
+            rids = entry.get("recipe_ids") or [x.strip() for x in str(entry.get("item") or "").split(",") if x.strip()]
+            self.assertGreater(len(rids), 0)
+            for rid in rids:
+                self.assertNotIn(rid, passed_ids, f"Unsupported recipe {rid} must never be reported as PASS")
 
     def test_07_filesystem_persistence_failure_preserves_committed_state_and_never_fabricates_healthy(self):
-        """Real filesystem read-only failure (chmod 0500) must keep previously committed session durable,
-        fail uncommitted writes explicitly, and never fabricate HEALTHY."""
-        import json
+        """Deterministic OS-level ENOSPC fault at os.replace (works even under root UID) must actually fire,
+        preserve previously committed bytes on disk, recover exact last committed state, never fabricate HEALTHY,
+        and allow follow-up resume without stalling at 3-4 recipes."""
+        import errno
         import tempfile
-        with tempfile.TemporaryDirectory(prefix="ds_fs_fail_") as td:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="ds_fs_enospc_") as td:
             eng = ExpertDiagnosticEngine(corpus_dir=td)
             ad = LocalTargetAdapter()
             sess = eng.start_investigation(
@@ -177,45 +194,62 @@ class TestLargeProcessFailureIsolationAndResume(unittest.TestCase):
                 adapter=ad,
                 default_check_budget=False,
             )
-            # First run commits valid session state to disk
+            # 1. Commit valid initial state to disk
             sess = eng.continue_investigation(sess.investigation_id, adapter=ad)
             committed_records = len(sess.ledger._records)
+            committed_checks = len(sess.checks)
             self.assertGreater(committed_records, 0)
+            self.assertGreaterEqual(committed_checks, 10)
 
-            # Locate persisted session file on disk and record its pre-failure content
             persisted_files = [
                 os.path.join(root, fn)
                 for root, _dirs, files in os.walk(td)
                 for fn in files
                 if sess.investigation_id in fn
             ]
-            self.assertGreater(len(persisted_files), 0, "Expected committed session file on disk")
+            self.assertGreater(len(persisted_files), 0)
             session_file = persisted_files[0]
-            with open(session_file, "rb") as _fh:
-                pre_fail_bytes = _fh.read()
-            parent_dir = os.path.dirname(session_file)
+            with open(session_file, "rb") as fh:
+                pre_fail_bytes = fh.read()
 
-            # Induce real OS filesystem write failure (read-only parent directory)
-            os.chmod(parent_dir, 0o500)
-            try:
-                # Subsequent save attempt must not corrupt the previously committed file
-                try:
+            # 2. Deterministically inject real OSError(ENOSPC) at os.replace and ASSERT it actually fires
+            fault_state = {"fired": False, "err": None}
+            orig_replace = os.replace
+
+            def failing_replace(src, dst):
+                if sess.investigation_id in str(dst):
+                    fault_state["fired"] = True
+                    err = OSError(errno.ENOSPC, "No space left on device")
+                    fault_state["err"] = err
+                    raise err
+                return orig_replace(src, dst)
+
+            from extractor.expert_diagnostic_engine import InvestigationPersistenceError
+            with mock.patch("os.replace", side_effect=failing_replace):
+                with self.assertRaises(InvestigationPersistenceError):
                     sess._save_to_disk()
-                except Exception:
-                    pass
-                with open(session_file, "rb") as _fh:
-                    post_fail_bytes = _fh.read()
-                self.assertEqual(post_fail_bytes, pre_fail_bytes)
-            finally:
-                os.chmod(parent_dir, 0o700)
 
-            # Recovery from persisted file reconstructs valid committed state
-            recovered = eng.recover_session(sess.investigation_id)
+            self.assertTrue(fault_state["fired"], "Injected ENOSPC os.replace fault must actually have executed")
+            self.assertEqual(fault_state["err"].errno, errno.ENOSPC)
+
+            # 3. Previously committed on-disk bytes must remain byte-identical
+            with open(session_file, "rb") as fh:
+                post_fail_bytes = fh.read()
+            self.assertEqual(post_fail_bytes, pre_fail_bytes)
+
+            # 4. Fresh engine recovery reconstructs exact last valid committed state & never fabricates HEALTHY
+            eng2 = ExpertDiagnosticEngine(corpus_dir=td)
+            recovered = eng2.recover_session(sess.investigation_id)
             self.assertIsNotNone(recovered)
             self.assertEqual(len(recovered.ledger._records), committed_records)
             concl = recovered.to_dict().get("conclusion") or {}
             verdict = concl.get("verdict") or concl.get("verdict_status") or concl.get("status")
             self.assertNotEqual(verdict, "HEALTHY")
+
+            # 5. Resume after clearing fault preserves all evidence and full check accounting (not 3-4 recipes)
+            resumed = eng2.continue_investigation(sess.investigation_id, adapter=ad)
+            self.assertGreaterEqual(len(resumed.checks), committed_checks)
+            self.assertGreaterEqual(len(resumed.ledger._records), committed_records)
 
 if __name__ == "__main__":
     unittest.main()

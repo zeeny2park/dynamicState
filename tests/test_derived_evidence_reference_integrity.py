@@ -20,7 +20,7 @@ from extractor.evidence_ledger import (
 class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
     def _build_large_obs(self):
         return {
-            "recipe_id": "RECIPE_LONG_RUNNING_BLOCKED_THREADS",
+            "recipe_id": "RECIPE_POTENTIAL_DEADLOCK_PATTERNS",
             "threads": [{"tid": 1000 + i, "state": "S", "syscall": "futex"} for i in range(20)],
             "callstacks_info": {"status": "ANOMALIES_DETECTED", "threads_inspected": 20},
             "blocked_threads": [{"tid": 1001, "waiting_on": "m1"}, {"tid": 1002, "waiting_on": "m2"}],
@@ -37,7 +37,7 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
             evidence_id="ev_primary_001",
             evidence_type=EVIDENCE_TYPE_DIAGNOSTIC,
             nature=NATURE_OBSERVATION,
-            source="RECIPE_LONG_RUNNING_BLOCKED_THREADS",
+            source="RECIPE_POTENTIAL_DEADLOCK_PATTERNS",
             session_id="sess_ref_01",
             observation="Primary deadlock finding",
             provenance={"provenance_class": "LIVE_RUNTIME_CAPTURE"},
@@ -55,7 +55,7 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
             evidence_id="ev_derived_002",
             evidence_type=EVIDENCE_TYPE_DIAGNOSTIC,
             nature=NATURE_OBSERVATION,
-            source="RECIPE_LONG_RUNNING_BLOCKED_THREADS",
+            source="RECIPE_POTENTIAL_DEADLOCK_PATTERNS",
             session_id="sess_ref_01",
             parent_evidence_ids=["ev_primary_001"],
             observation="Secondary blocked thread finding",
@@ -75,7 +75,7 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
             evidence_id="ev_derived_002",
             evidence_type=EVIDENCE_TYPE_DIAGNOSTIC,
             nature=NATURE_OBSERVATION,
-            source="RECIPE_LONG_RUNNING_BLOCKED_THREADS",
+            source="RECIPE_POTENTIAL_DEADLOCK_PATTERNS",
             session_id="sess_ref_01",
             parent_evidence_ids=["ev_primary_001"],
             observation="Secondary blocked thread finding",
@@ -373,40 +373,187 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
             resolve_nested_evidence_references(deep, led, expected_session_id="sess_x", max_depth=5)
 
     def test_07_real_engine_to_ledger_integration_recovery_and_report_consumer(self):
-        """End-to-end engine -> RuntimeEvidenceRecord -> EvidenceAdapter -> EvidenceLedger -> JSON -> recovery -> report."""
+        """Real engine -> multi-fact recipe -> RuntimeEvidenceRecord -> EvidenceAdapter -> EvidenceLedger
+        -> disk persistence -> destroy engine -> fresh engine recover_session() & from_dict() ->
+        resolve_record_references() -> report/JSON consumer -> rejected-primary fail-closed."""
+        import tempfile
+        from extractor.diagnostic_recipes import RecipeEvaluationResult
         from extractor.expert_diagnostic_engine import ExpertDiagnosticEngine
         from extractor.target_adapter import LocalTargetAdapter
 
-        eng = ExpertDiagnosticEngine()
-        ad = LocalTargetAdapter()
-        sess = eng.start_investigation(
-            problem_statement="Process deadlocked / hung with multiple blocked threads",
-            pid=os.getpid(),
-            adapter=ad,
-            default_check_budget=False,
+        large_obs = {
+            "recipe_id": "RECIPE_POTENTIAL_DEADLOCK_PATTERNS",
+            "deadlock_detected": True,
+            "address": "0x55555555a010",
+            "variable_name": "g_mutex_pair",
+            "threads": [{"tid": 2000 + i, "name": f"w_{i}", "state": "S", "syscall": "futex"} for i in range(16)],
+            "callstacks_info": {"status": "ANOMALIES_DETECTED", "threads_inspected": 16},
+            "blocked_threads": [{"tid": 2001, "waiting_on": "m1"}, {"tid": 2002, "waiting_on": "m2"}],
+            "k1": 1, "k2": 2, "k3": 3, "k4": 4, "k5": 5, "k6": 6,
+        }
+
+        with tempfile.TemporaryDirectory(prefix="ds_real_recov_") as td:
+            eng1 = ExpertDiagnosticEngine(corpus_dir=td)
+            ad1 = LocalTargetAdapter()
+            sess1 = eng1.start_investigation(
+                problem_statement="Process deadlocked / hung across worker threads",
+                pid=os.getpid(),
+                adapter=ad1,
+                default_check_budget=False,
+            )
+
+            # Force ONE recipe (RECIPE_POTENTIAL_DEADLOCK_PATTERNS) to emit 3 distinct supporting facts
+            # with a large observation through the REAL engine/adapter/ledger/persistence pipeline.
+            orig_collect = sess1.evidence_provider.collect_for_recipe
+            orig_eval_recipe = sess1.recipe_registry.get_recipe
+
+            def multi_fact_collect(recipe, *a, **kw):
+                res = orig_collect(recipe, *a, **kw)
+                if getattr(recipe, "recipe_id", "") == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS":
+                    if isinstance(res, tuple) and len(res) >= 1 and isinstance(res[0], dict):
+                        merged = dict(res[0])
+                        merged.update(large_obs)
+                        return (merged,) + res[1:]
+                    if isinstance(res, dict):
+                        merged = dict(res)
+                        merged.update(large_obs)
+                        return merged
+                return res
+
+            sess1.evidence_provider.collect_for_recipe = multi_fact_collect
+            # Patch recipe evaluation on the engine's recipe_registry so 3 distinct supporting facts are admitted
+            orig_eval = sess1.recipe_registry.evaluate_recipe
+            def multi_fact_eval(recipe, obs, *a, **kw):
+                if getattr(recipe, "recipe_id", "") == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS":
+                    return RecipeEvaluationResult(
+                        recipe_id=recipe.recipe_id,
+                        status="FAIL",
+                        confidence=0.92,
+                        confidence_basis="MULTI_THREAD_DEADLOCK_OBSERVED",
+                        supporting_facts=[
+                            "Thread w_1 (tid 2001) blocked on mutex m1",
+                            "Thread w_2 (tid 2002) blocked on mutex m2",
+                            "Thread w_3 (tid 2003) stalled waiting on futex",
+                        ],
+                        contradicting_facts=[],
+                        details={"finding_category": "DEADLOCK_INDICATORS", "blocked_count": 3},
+                    )
+                return orig_eval(recipe, obs, *a, **kw)
+
+            sess1.recipe_registry.evaluate_recipe = multi_fact_eval
+            sess1 = eng1.continue_investigation(sess1.investigation_id, adapter=ad1)
+            inv_id = sess1.investigation_id
+
+            # 1. Prove that at least one real derived evidence record with _ref_evidence_id was generated
+            lrbt_recs = [r for r in sess1.ledger._records if r.source == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS"]
+            self.assertGreaterEqual(len(lrbt_recs), 3, "Expected >=3 supporting records from real engine pipeline")
+            derived_with_refs = [
+                r for r in lrbt_recs
+                if r.parent_evidence_ids and "_ref_evidence_id" in json.dumps(r.details, default=str)
+            ]
+            self.assertGreaterEqual(
+                len(derived_with_refs),
+                2,
+                "Engine pipeline must generate real derived records with compact _ref_evidence_id markers",
+            )
+            primary_rec = lrbt_recs[0]
+            for drec in derived_with_refs:
+                self.assertIn(primary_rec.evidence_id, drec.parent_evidence_ids)
+                self.assertNotEqual(drec.observation, primary_rec.observation)
+
+            # 2. Destroy original engine/session and recover from disk in a brand-new engine instance
+            del sess1
+            del eng1
+            eng2 = ExpertDiagnosticEngine(corpus_dir=td)
+            recovered = eng2.recover_session(inv_id)
+            self.assertIsNotNone(recovered, "recover_session() must reconstruct persisted session from disk")
+            recovered.ledger.validate_evidence_references()
+
+            # Also verify direct EvidenceLedger.from_dict() round-trip on recovered ledger
+            ledger_roundtrip = EvidenceLedger.from_dict(recovered.ledger.to_dict())
+            ledger_roundtrip.validate_evidence_references()
+
+            # 3. Reconstruct every derived record and verify exact semantic parity with primary's full payload
+            rec_primary = ledger_roundtrip.resolve_record_references(primary_rec.evidence_id)
+            for drec in derived_with_refs:
+                reconstructed = ledger_roundtrip.resolve_record_references(drec.evidence_id)
+                self.assertEqual(reconstructed["evidence_id"], drec.evidence_id)
+                self.assertEqual(reconstructed["observation"], drec.observation)
+                self.assertEqual(
+                    reconstructed["details"]["raw_observation"],
+                    rec_primary["details"]["raw_observation"],
+                )
+                self.assertNotIn("_ref_evidence_id", json.dumps(reconstructed, default=str))
+
+            # 4. Report & JSON export succeed cleanly on recovered session
+            report = recovered.build_diagnostic_report()
+            rep_dict = report.to_dict() if hasattr(report, "to_dict") else report
+            self.assertIn("section_g_evidence_and_provenance", rep_dict)
+
+            # 5. Inject rejected primary record -> consumer/report validation MUST fail closed
+            target_in_rec = next(r for r in recovered.ledger._records if r.evidence_id == primary_rec.evidence_id)
+            target_in_rec.admission_state = EvidenceAdmissionState.REJECTED
+            with self.assertRaisesRegex(ValueError, "STALE_OR_UNADMITTED_EVIDENCE_REFERENCE"):
+                recovered.ledger.validate_evidence_references()
+            with self.assertRaisesRegex(ValueError, "STALE_OR_UNADMITTED_EVIDENCE_REFERENCE"):
+                recovered.ledger.resolve_record_references(derived_with_refs[0].evidence_id)
+            with self.assertRaisesRegex(
+                ValueError, "(STALE_OR_UNADMITTED_EVIDENCE_REFERENCE|missing or unaccepted evidence)"
+            ):
+                recovered.build_diagnostic_report()
+
+    def test_08_invalid_max_depth_malformed_legacy_schema_and_dict_key_alias_rejected(self):
+        """Adversarial resolver checks: invalid max_depth, malformed legacy schema versions, dict key aliasing, wide/deep payloads."""
+        rec_a = EvidenceRecord(
+            evidence_id="ev_a",
+            evidence_type=EVIDENCE_TYPE_DIAGNOSTIC,
+            nature=NATURE_OBSERVATION,
+            source="test",
+            session_id="sess_z",
+            schema_version="2.0",
+            observation="a",
+            details={"raw_observation": {"val": 1}},
+            admission_state=EvidenceAdmissionState.ACCEPTED,
         )
-        sess = eng.continue_investigation(sess.investigation_id, adapter=ad)
+        ref = {"_ref_evidence_id": "ev_a", "_ref_field": "raw_observation"}
 
-        # Validate every reference in the live ledger produced by the real engine
-        sess.ledger.validate_evidence_references()
-        self.assertGreater(len(sess.ledger._records), 0)
+        # 1. Invalid max_depth values rejected explicitly
+        for bad_depth in (0, -5, True, False, "10", 2.5, None):
+            with self.subTest(bad_depth=bad_depth):
+                with self.assertRaisesRegex(ValueError, "INVALID_MAX_DEPTH"):
+                    resolve_evidence_reference(ref, {"ev_a": rec_a}, expected_session_id="sess_z", max_depth=bad_depth)
 
-        # Verify every derived record's references resolve cleanly via resolve_record_references()
-        for rec in sess.ledger._records:
-            reconstructed = sess.ledger.resolve_record_references(rec.evidence_id)
-            self.assertEqual(reconstructed["evidence_id"], rec.evidence_id)
-            self.assertEqual(reconstructed["source"], rec.source)
-            self.assertEqual(reconstructed["observation"], rec.observation)
-            # No unresolved _ref_evidence_id markers remain after consumer reconstruction
-            self.assertNotIn("_ref_evidence_id", json.dumps(reconstructed, default=str))
+        # 2. Malformed legacy schema versions ('1.abc', '1.0-forged', '0.evil') must NOT qualify as legacy
+        for bad_sv in ("1.abc", "1.0-forged", "0.evil", "1.", "0.0"):
+            with self.subTest(bad_sv=bad_sv):
+                forged = {
+                    "evidence_id": "ev_forged",
+                    "session_id": None,
+                    "schema_version": bad_sv,
+                    "admission_state": None,
+                    "details": {"raw_observation": {"x": 1}},
+                }
+                with self.assertRaisesRegex(ValueError, "CROSS_SESSION_EVIDENCE_REFERENCE"):
+                    resolve_evidence_reference(
+                        {"_ref_evidence_id": "ev_forged", "_ref_field": "raw_observation"},
+                        {"ev_forged": forged},
+                        expected_session_id="sess_z",
+                        allow_legacy_missing_session=True,
+                        allow_legacy_missing_admission=True,
+                    )
 
-        # JSON round-trip & report generation consumer check
-        raw_json = sess.ledger.to_json(indent=None)
-        parsed = json.loads(raw_json)
-        self.assertEqual(parsed["record_count"], len(sess.ledger._records))
-        report = sess.build_diagnostic_report()
-        rep_dict = report.to_dict() if hasattr(report, "to_dict") else report
-        self.assertIn("section_g_evidence_and_provenance", rep_dict)
+        # 3. Dict-backed key/ID alias mismatch rejected
+        with self.assertRaisesRegex(ValueError, "DUPLICATE_EVIDENCE_REFERENCE_TARGET"):
+            resolve_evidence_reference(
+                {"_ref_evidence_id": "alias_key", "_ref_field": "raw_observation"},
+                {"alias_key": rec_a},
+                expected_session_id="sess_z",
+            )
+
+        # 4. Wide payload (1,000 keys) resolves cleanly without RecursionError
+        wide = {f"k_{i}": (ref if i == 999 else i) for i in range(1000)}
+        resolved_wide = resolve_nested_evidence_references(wide, {"ev_a": rec_a}, expected_session_id="sess_z")
+        self.assertEqual(resolved_wide["k_999"], {"val": 1})
 
 if __name__ == "__main__":
     unittest.main()

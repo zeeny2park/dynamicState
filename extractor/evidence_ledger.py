@@ -345,12 +345,21 @@ _ALLOWED_REFERENCE_ADMISSION_STATES = frozenset({"ACCEPTED"})
 _DEFAULT_MAX_REFERENCE_DEPTH = 64
 
 
+_SUPPORTED_LEGACY_SCHEMA_VERSIONS = frozenset({"1.0", "1.1", "1.2"})
+
+
 def _is_legacy_schema_version(rec: Any) -> bool:
+    """Strict allowlist check for genuinely supported legacy record schemas (never prefix matching)."""
     sv = rec.get("schema_version") if isinstance(rec, dict) else getattr(rec, "schema_version", None)
-    if sv is None:
+    if not isinstance(sv, str):
         return False
-    s = str(sv).strip()
-    return s.startswith("0.") or s.startswith("1.")
+    return sv.strip() in _SUPPORTED_LEGACY_SCHEMA_VERSIONS
+
+
+def _validate_max_depth(max_depth: Any) -> int:
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+        raise ValueError(f"INVALID_MAX_DEPTH: max_depth must be a positive integer, got {max_depth!r}")
+    return max_depth
 
 
 def is_evidence_reference(obj: Any) -> bool:
@@ -369,10 +378,16 @@ def _extract_valid_ref_id(ref_obj: Dict[str, Any]) -> str:
 
 
 def _build_record_index(ledger_or_records: Any) -> Dict[str, Any]:
-    """Build an authoritative O(1) evidence_id -> record map, failing closed on duplicate IDs."""
+    """Build an authoritative O(1) evidence_id -> record map, failing closed on duplicate or aliased IDs."""
     if ledger_or_records is None:
         return {}
     if isinstance(ledger_or_records, dict):
+        for k, r in ledger_or_records.items():
+            rid = r.get("evidence_id") if isinstance(r, dict) else getattr(r, "evidence_id", None)
+            if rid is not None and str(rid) != str(k):
+                raise ValueError(
+                    f"DUPLICATE_EVIDENCE_REFERENCE_TARGET: dict key '{k}' does not match record evidence_id '{rid}'"
+                )
         return ledger_or_records
     records_seq = None
     if hasattr(ledger_or_records, "_records"):
@@ -469,6 +484,7 @@ def resolve_evidence_reference(
     - Explicit admission_state allowlist ('ACCEPTED' only; missing/other states rejected unless legacy migration policy)
     - Cycle detection and bounded recursion depth
     """
+    _validate_max_depth(max_depth)
     if not is_evidence_reference(ref_obj):
         return ref_obj
     if _depth > max_depth:
@@ -547,6 +563,7 @@ def resolve_nested_evidence_references(
     _depth: int = 0,
 ) -> Any:
     """Recursively resolve all canonical {'_ref_evidence_id': ...} markers with bounded depth and O(1) index."""
+    _validate_max_depth(max_depth)
     if _depth > max_depth:
         raise ValueError(f"MAX_REFERENCE_DEPTH_EXCEEDED: payload nesting exceeded max_depth={max_depth}")
     idx = _index if _index is not None else _build_record_index(ledger_or_records)
@@ -2952,6 +2969,7 @@ class EvidenceLedger:
         max_depth: int = _DEFAULT_MAX_REFERENCE_DEPTH,
     ) -> None:
         """Fail-closed O(N) validation that every _ref_evidence_id in every ledger record resolves cleanly."""
+        _validate_max_depth(max_depth)
         idx = _build_record_index(self)
         for rec in self._records:
             expected_sid = rec.session_id or self.session_id
@@ -3244,7 +3262,7 @@ class EvidenceLedger:
             except ImportError:
                 ledger.trust_store = None
 
-        is_legacy_ledger = str(getattr(ledger, "schema_version", "") or "").startswith(("0.", "1."))
+        is_legacy_ledger = str(getattr(ledger, "schema_version", "") or "").strip() in _SUPPORTED_LEGACY_SCHEMA_VERSIONS
         ledger.validate_evidence_references(
             allow_legacy_missing_session=is_legacy_ledger,
             allow_legacy_missing_admission=is_legacy_ledger,
