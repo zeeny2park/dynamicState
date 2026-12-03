@@ -287,6 +287,14 @@ jobs:
         run: |
           python3 scripts/run_unittest.py -v tests/test_remote_elf_identity_cache_integrity.py
 
+      - name: Run EvidenceLedger Serialization Differential Tests
+        run: |
+          python3 scripts/run_unittest.py -v tests/test_evidence_ledger_serialization_differential.py
+
+      - name: Run Large Process Failure Isolation and Resume Tests
+        run: |
+          python3 scripts/run_unittest.py -v tests/test_large_process_failure_isolation_and_resume.py
+
       - name: Run Phase 2.0-A.3.18 Persistence Failure Closure Tests
         run: |
           python3 scripts/run_unittest.py tests/test_phase2_0_a_3_18_persistence_failure_closure.py

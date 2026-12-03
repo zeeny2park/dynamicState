@@ -936,20 +936,34 @@ class EvidenceRecord:
         return "SUSPECTED"
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to JSON-serializable dictionary without None values for optional fields."""
+        """Convert to JSON-serializable dictionary without None values for optional fields.
+
+        Every container field (provenance, details, observation, and optional structured
+        metadata) is sanitized via strip_sensitive_session_secrets() exactly once to avoid
+        redundant recursive re-walks on large payloads while preserving strict secret filtering.
+        """
+        containers = _SECRET_STRIP_CONTAINERS
         prov_copy = strip_sensitive_session_secrets(dict(self.provenance)) if self.provenance else {}
         if "verifier_attestation" in prov_copy and isinstance(prov_copy["verifier_attestation"], dict):
             safe_att = dict(prov_copy["verifier_attestation"])
             safe_att.pop("token", None)
             prov_copy["verifier_attestation"] = safe_att
         if "live_capture_receipt" in prov_copy and hasattr(prov_copy["live_capture_receipt"], "to_dict"):
-            prov_copy["live_capture_receipt"] = prov_copy["live_capture_receipt"].to_dict()
+            prov_copy["live_capture_receipt"] = strip_sensitive_session_secrets(
+                prov_copy["live_capture_receipt"].to_dict()
+            )
 
         details_copy = strip_sensitive_session_secrets(dict(self.details)) if self.details else {}
         if "live_capture_receipt" in details_copy and hasattr(details_copy["live_capture_receipt"], "to_dict"):
-            details_copy["live_capture_receipt"] = details_copy["live_capture_receipt"].to_dict()
+            details_copy["live_capture_receipt"] = strip_sensitive_session_secrets(
+                details_copy["live_capture_receipt"].to_dict()
+            )
 
-        obs_copy = strip_sensitive_session_secrets(self.observation) if isinstance(self.observation, (dict, list)) else self.observation
+        obs_copy = (
+            strip_sensitive_session_secrets(self.observation)
+            if isinstance(self.observation, containers)
+            else self.observation
+        )
 
         data: Dict[str, Any] = {
             "evidence_id": self.evidence_id,
@@ -958,7 +972,10 @@ class EvidenceRecord:
             "source": self.source,
             "timestamp": self.timestamp,
             "observation": obs_copy,
-            "parent_evidence_ids": list(self.parent_evidence_ids),
+            "parent_evidence_ids": [
+                strip_sensitive_session_secrets(p) if isinstance(p, containers) else p
+                for p in self.parent_evidence_ids
+            ],
             "schema_version": self.schema_version,
             "provenance": prov_copy,
             "details": details_copy,
@@ -967,29 +984,25 @@ class EvidenceRecord:
             data["session_id"] = self.session_id
         if self.finding_id is not None:
             data["finding_id"] = self.finding_id
-        if self.target_identity is not None:
-            data["target_identity"] = self.target_identity
-        if self.snapshot_ref is not None:
-            data["snapshot_ref"] = self.snapshot_ref
         if self.admission_state is not None:
             data["admission_state"] = getattr(self.admission_state, "value", str(self.admission_state))
         if self.admission_reason is not None:
             data["admission_reason"] = self.admission_reason
-        if self.provenance_lineage is not None:
-            data["provenance_lineage"] = self.provenance_lineage
-        if self.capture_quality is not None:
-            data["capture_quality"] = self.capture_quality
-        if self.object_observation is not None:
-            data["object_observation"] = self.object_observation
-        if self.field_observation is not None:
-            data["field_observation"] = self.field_observation
-        if self.static_code_link is not None:
-            data["static_code_link"] = self.static_code_link
-        if self.comparison_observation is not None:
-            data["comparison_observation"] = self.comparison_observation
-        if self.uncertainty is not None:
-            data["uncertainty"] = self.uncertainty
-        return strip_sensitive_session_secrets(data)
+        for opt_key in (
+            "target_identity",
+            "snapshot_ref",
+            "provenance_lineage",
+            "capture_quality",
+            "object_observation",
+            "field_observation",
+            "static_code_link",
+            "comparison_observation",
+            "uncertainty",
+        ):
+            opt_val = getattr(self, opt_key, None)
+            if opt_val is not None:
+                data[opt_key] = strip_sensitive_session_secrets(opt_val) if isinstance(opt_val, containers) else opt_val
+        return data
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "EvidenceRecord":

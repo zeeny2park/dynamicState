@@ -3493,12 +3493,17 @@ class AdaptiveInvestigationSession:
             else:
                 ev_id = f"ev_{uuid.uuid4().hex[:12]}"
                 prov_class = eff_step_prov
+                step_raw_obs = (
+                    {"_ref_evidence_id": primary_step_ev_id, "recipe_id": recipe.recipe_id}
+                    if (i > 0 and primary_step_ev_id and isinstance(obs_data, dict))
+                    else obs_data
+                )
                 matching_rec = RuntimeEvidenceRecord(
                     evidence_id=ev_id,
                     collection_method=recipe.recipe_id,
                     target_pid=self.pid,
                     observed_value=obs_actual_val,
-                    raw_observation=obs_data,
+                    raw_observation=step_raw_obs,
                     normalized_observation=obs_actual_val,
                     provenance_class=prov_class,
                 )
@@ -3516,7 +3521,17 @@ class AdaptiveInvestigationSession:
                     matching_rec.raw_details["derived_from"] = primary_step_ev_id
 
             consumed_step_ev_ids.append(ev_id)
-            step_ev_details = dict(eval_result.details)
+            if i > 0 and primary_step_ev_id:
+                step_ev_details = {
+                    k: (
+                        {"_ref_evidence_id": primary_step_ev_id}
+                        if isinstance(v, (dict, list)) and len(v) > 8
+                        else v
+                    )
+                    for k, v in eval_result.details.items()
+                }
+            else:
+                step_ev_details = dict(eval_result.details)
             eff_parents = [primary_step_ev_id] if (i > 0 and primary_step_ev_id) else ([inherited_parent_id] if inherited_parent_id else [])
             if eff_parents:
                 step_ev_details["derived_from"] = eff_parents[0]
@@ -3535,7 +3550,11 @@ class AdaptiveInvestigationSession:
                 "address": obs_data.get("address") or obs_data.get("faulting_address"),
                 "symbol": obs_data.get("pointer_name") or obs_data.get("variable_name"),
                 "observed_value": obs_actual_val,
-                "raw_observation": obs_data,
+                "raw_observation": (
+                    {"_ref_evidence_id": primary_step_ev_id, "recipe_id": recipe.recipe_id}
+                    if (i > 0 and primary_step_ev_id and isinstance(obs_data, dict))
+                    else obs_data
+                ),
                 "normalized_observation": obs_actual_val,
                 "provenance_class": prov_class,
                 **({"parent_evidence_ids": eff_parents} if eff_parents else {}),
