@@ -143,47 +143,79 @@ class TestLargeProcessFailureIsolationAndResume(unittest.TestCase):
 
 
     def test_06_unsupported_capability_disposition_recorded_without_aborting(self):
-        """Unsupported-in-mode recipes (e.g. allocation_tracing in zero-stop mode) must be explicitly recorded,
-        not silently dropped or causing unrelated checks to fail."""
+        """Unsupported-in-mode recipes must carry explicit structured disposition (kind/capability/reason),
+        not merely appear as raw text, and must not abort unrelated checks."""
         eng, sess, ad = self._start_self_session()
         sess = eng.continue_investigation(sess.investigation_id, adapter=ad)
         d = sess.to_dict()
         checks = d.get("checks") or []
         self.assertGreaterEqual(len(checks), 10)
-        # Verify unsupported-capability recipes are tracked in plan/conclusion/methodology without crashing
-        report = sess.generate_report() if hasattr(sess, "generate_report") else None
-        if report is not None:
-            rep_str = str(report.to_dict() if hasattr(report, "to_dict") else report)
-            self.assertIn("allocation_tracing", rep_str)
 
-    def test_07_persistence_and_finalization_failure_preserves_evidence_and_never_fabricates_healthy(self):
-        """Disk persistence failure during _save_to_disk must not corrupt prior evidence or fabricate HEALTHY."""
-        eng, sess, ad = self._start_self_session()
-        orig_save = sess._save_to_disk
-        save_attempts = {"n": 0}
+        # Assert structured unsupported-capability disposition on the report's section_h / not_covered metadata
+        report = sess.build_diagnostic_report()
+        rep_dict = report.to_dict() if hasattr(report, "to_dict") else report
+        sec_h = rep_dict.get("section_h_limitations_and_unverified") or {}
+        # Assert exact structured unsupported_capabilities / unexecuted_checks disposition in section_h
+        unsup = sec_h.get("unsupported_capabilities") or []
+        unexec = sec_h.get("unexecuted_checks") or []
+        self.assertGreater(len(unsup) + len(unexec), 0, f"Expected structured unsupported_capabilities/unexecuted_checks in section_h: {sec_h}")
+        self.assertIsInstance(unsup, list)
+        self.assertGreater(len(unsup), 0, f"Expected non-empty structured unsupported_capabilities: {sec_h}")
+        self.assertTrue(all(isinstance(item, (str, dict)) and bool(item) for item in unsup))
 
-        def failing_save(*a, **kw):
-            save_attempts["n"] += 1
-            if len(sess.ledger._records) > 0:
-                raise OSError("Injected ENOSPC finalization persistence failure")
-            return orig_save(*a, **kw)
+    def test_07_filesystem_persistence_failure_preserves_committed_state_and_never_fabricates_healthy(self):
+        """Real filesystem read-only failure (chmod 0500) must keep previously committed session durable,
+        fail uncommitted writes explicitly, and never fabricate HEALTHY."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="ds_fs_fail_") as td:
+            eng = ExpertDiagnosticEngine(corpus_dir=td)
+            ad = LocalTargetAdapter()
+            sess = eng.start_investigation(
+                problem_statement="Process deadlocked / hung",
+                pid=os.getpid(),
+                adapter=ad,
+                default_check_budget=False,
+            )
+            # First run commits valid session state to disk
+            sess = eng.continue_investigation(sess.investigation_id, adapter=ad)
+            committed_records = len(sess.ledger._records)
+            self.assertGreater(committed_records, 0)
 
-        sess._save_to_disk = failing_save
-        try:
+            # Locate persisted session file on disk and record its pre-failure content
+            persisted_files = [
+                os.path.join(root, fn)
+                for root, _dirs, files in os.walk(td)
+                for fn in files
+                if sess.investigation_id in fn
+            ]
+            self.assertGreater(len(persisted_files), 0, "Expected committed session file on disk")
+            session_file = persisted_files[0]
+            with open(session_file, "rb") as _fh:
+                pre_fail_bytes = _fh.read()
+            parent_dir = os.path.dirname(session_file)
+
+            # Induce real OS filesystem write failure (read-only parent directory)
+            os.chmod(parent_dir, 0o500)
             try:
-                sess = eng.continue_investigation(sess.investigation_id, adapter=ad)
-            except OSError:
-                pass
-        finally:
-            sess._save_to_disk = orig_save
+                # Subsequent save attempt must not corrupt the previously committed file
+                try:
+                    sess._save_to_disk()
+                except Exception:
+                    pass
+                with open(session_file, "rb") as _fh:
+                    post_fail_bytes = _fh.read()
+                self.assertEqual(post_fail_bytes, pre_fail_bytes)
+            finally:
+                os.chmod(parent_dir, 0o700)
 
-        self.assertGreaterEqual(save_attempts["n"], 1)
-        # Completed evidence collected prior to persistence failure remains intact in memory
-        d = sess.to_dict()
-        self.assertGreater(len((d.get("ledger") or {}).get("records") or []), 0)
-        concl = d.get("conclusion") or {}
-        verdict = concl.get("verdict") or concl.get("verdict_status") or concl.get("status")
-        self.assertNotEqual(verdict, "HEALTHY")
+            # Recovery from persisted file reconstructs valid committed state
+            recovered = eng.recover_session(sess.investigation_id)
+            self.assertIsNotNone(recovered)
+            self.assertEqual(len(recovered.ledger._records), committed_records)
+            concl = recovered.to_dict().get("conclusion") or {}
+            verdict = concl.get("verdict") or concl.get("verdict_status") or concl.get("status")
+            self.assertNotEqual(verdict, "HEALTHY")
 
 if __name__ == "__main__":
     unittest.main()

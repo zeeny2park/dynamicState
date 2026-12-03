@@ -341,36 +341,69 @@ def strip_sensitive_session_secrets(obj: Any) -> Any:
 
 
 
-_UNADMITTED_REFERENCE_STATES = frozenset({"REJECTED", "QUARANTINED", "FAILED", "STALE", "INVALID", "UNVERIFIED"})
+_ALLOWED_REFERENCE_ADMISSION_STATES = frozenset({"ACCEPTED"})
+_DEFAULT_MAX_REFERENCE_DEPTH = 64
+
+
+def _is_legacy_schema_version(rec: Any) -> bool:
+    sv = rec.get("schema_version") if isinstance(rec, dict) else getattr(rec, "schema_version", None)
+    if sv is None:
+        return False
+    s = str(sv).strip()
+    return s.startswith("0.") or s.startswith("1.")
 
 
 def is_evidence_reference(obj: Any) -> bool:
-    """Returns True if obj is a canonical derived-evidence reference marker."""
-    return (
-        isinstance(obj, dict)
-        and isinstance(obj.get("_ref_evidence_id"), str)
-        and bool(obj["_ref_evidence_id"].strip())
-    )
+    """Returns True if obj is a dict carrying the '_ref_evidence_id' reference marker key."""
+    return isinstance(obj, dict) and "_ref_evidence_id" in obj
 
 
-def _lookup_evidence_record(evidence_id: str, ledger_or_records: Any) -> Optional[Any]:
+def _extract_valid_ref_id(ref_obj: Dict[str, Any]) -> str:
+    raw_id = ref_obj.get("_ref_evidence_id")
+    if not isinstance(raw_id, str) or not raw_id or raw_id != raw_id.strip() or any(ch.isspace() for ch in raw_id):
+        raise ValueError(
+            f"MALFORMED_EVIDENCE_REFERENCE: invalid _ref_evidence_id {raw_id!r} "
+            "(must be a non-empty string with no whitespace)"
+        )
+    return raw_id
+
+
+def _build_record_index(ledger_or_records: Any) -> Dict[str, Any]:
+    """Build an authoritative O(1) evidence_id -> record map, failing closed on duplicate IDs."""
+    if ledger_or_records is None:
+        return {}
+    if isinstance(ledger_or_records, dict):
+        return ledger_or_records
+    records_seq = None
+    if hasattr(ledger_or_records, "_records"):
+        records_seq = getattr(ledger_or_records, "_records", [])
+    elif isinstance(ledger_or_records, (list, tuple)):
+        records_seq = ledger_or_records
+    if records_seq is not None:
+        index: Dict[str, Any] = {}
+        for r in records_seq:
+            rid = r.get("evidence_id") if isinstance(r, dict) else getattr(r, "evidence_id", None)
+            if rid is None:
+                continue
+            if rid in index:
+                raise ValueError(f"DUPLICATE_EVIDENCE_REFERENCE_TARGET: duplicate evidence_id '{rid}'")
+            index[rid] = r
+        return index
+    return {}
+
+
+def _lookup_evidence_record(evidence_id: str, ledger_or_records: Any, index: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+    if index is not None:
+        return index.get(evidence_id)
     if ledger_or_records is None:
         return None
-    if hasattr(ledger_or_records, "get_record"):
-        rec = ledger_or_records.get_record(evidence_id)
-        if rec is not None:
-            return rec
-    if hasattr(ledger_or_records, "_records"):
-        for r in getattr(ledger_or_records, "_records", []):
-            if getattr(r, "evidence_id", None) == evidence_id:
-                return r
     if isinstance(ledger_or_records, dict):
         return ledger_or_records.get(evidence_id)
-    if isinstance(ledger_or_records, (list, tuple)):
-        for r in ledger_or_records:
-            rid = r.get("evidence_id") if isinstance(r, dict) else getattr(r, "evidence_id", None)
-            if rid == evidence_id:
-                return r
+    built = _build_record_index(ledger_or_records)
+    if evidence_id in built:
+        return built[evidence_id]
+    if hasattr(ledger_or_records, "get_record"):
+        return ledger_or_records.get_record(evidence_id)
     return None
 
 
@@ -386,6 +419,9 @@ def _extract_field_from_record(rec: Any, field_path: Optional[str]) -> Any:
         if isinstance(rec, dict):
             return rec.get("raw_observation", rec.get("observation"))
         return getattr(rec, "observation", None)
+
+    if not isinstance(field_path, str) or not field_path.strip():
+        raise ValueError(f"MALFORMED_EVIDENCE_REFERENCE: invalid _ref_field {field_path!r}")
 
     if field_path.startswith("details."):
         sub = field_path[len("details."):]
@@ -417,37 +453,67 @@ def resolve_evidence_reference(
     *,
     expected_session_id: Optional[str] = None,
     default_field: Optional[str] = None,
+    allow_legacy_missing_session: bool = False,
+    allow_legacy_missing_admission: bool = False,
+    max_depth: int = _DEFAULT_MAX_REFERENCE_DEPTH,
     _visited: Optional[Set[str]] = None,
+    _index: Optional[Dict[str, Any]] = None,
+    _depth: int = 0,
 ) -> Any:
     """Resolve a canonical {'_ref_evidence_id': ...} marker fail-closed against authoritative records.
 
-    Rejects missing targets, reference cycles, cross-session references, and stale/unadmitted targets.
+    Enforces:
+    - Strict _ref_evidence_id syntax (no empty/whitespace/non-string IDs)
+    - O(1) lookup with duplicate target rejection
+    - Strict session identity match (missing target session_id rejected unless explicit legacy migration policy)
+    - Explicit admission_state allowlist ('ACCEPTED' only; missing/other states rejected unless legacy migration policy)
+    - Cycle detection and bounded recursion depth
     """
     if not is_evidence_reference(ref_obj):
         return ref_obj
-    target_id = ref_obj["_ref_evidence_id"].strip()
+    if _depth > max_depth:
+        raise ValueError(f"MAX_REFERENCE_DEPTH_EXCEEDED: reference chain exceeded max_depth={max_depth}")
+
+    target_id = _extract_valid_ref_id(ref_obj)
     visited = set(_visited or ())
     if target_id in visited:
         raise ValueError(f"CYCLIC_EVIDENCE_REFERENCE: cycle detected at '{target_id}'")
     visited.add(target_id)
 
-    target = _lookup_evidence_record(target_id, ledger_or_records)
+    idx = _index if _index is not None else _build_record_index(ledger_or_records)
+    target = _lookup_evidence_record(target_id, ledger_or_records, index=idx)
     if target is None:
         raise ValueError(f"UNRESOLVED_EVIDENCE_REFERENCE: referenced evidence_id '{target_id}' not found")
 
-    target_sid = target.get("session_id") if isinstance(target, dict) else getattr(target, "session_id", None)
-    if expected_session_id and target_sid and str(target_sid) != str(expected_session_id):
-        raise ValueError(
-            f"CROSS_SESSION_EVIDENCE_REFERENCE: '{target_id}' belongs to session '{target_sid}', "
-            f"expected '{expected_session_id}'"
-        )
-
-    raw_state = target.get("admission_state") if isinstance(target, dict) else getattr(target, "admission_state", None)
-    if raw_state is not None:
-        state_str = getattr(raw_state, "value", str(raw_state)).upper()
-        if state_str in _UNADMITTED_REFERENCE_STATES:
+    # Strict session_id validation (missing target session_id must NOT silently pass)
+    if expected_session_id:
+        target_sid = target.get("session_id") if isinstance(target, dict) else getattr(target, "session_id", None)
+        target_sid_str = str(target_sid).strip() if target_sid is not None else ""
+        if not target_sid_str:
+            if not (allow_legacy_missing_session and _is_legacy_schema_version(target)):
+                raise ValueError(
+                    f"CROSS_SESSION_EVIDENCE_REFERENCE: referenced record '{target_id}' is missing session_id "
+                    f"(expected '{expected_session_id}')"
+                )
+        elif target_sid_str != str(expected_session_id).strip():
             raise ValueError(
-                f"STALE_OR_UNADMITTED_EVIDENCE_REFERENCE: '{target_id}' has disallowed admission_state '{state_str}'"
+                f"CROSS_SESSION_EVIDENCE_REFERENCE: '{target_id}' belongs to session '{target_sid_str}', "
+                f"expected '{expected_session_id}'"
+            )
+
+    # Explicit admission_state allowlist (applies identically to EvidenceRecord and dict-backed records)
+    raw_state = target.get("admission_state") if isinstance(target, dict) else getattr(target, "admission_state", None)
+    if raw_state is None or str(getattr(raw_state, "value", raw_state)).strip() == "":
+        if not (allow_legacy_missing_admission and _is_legacy_schema_version(target)):
+            raise ValueError(
+                f"STALE_OR_UNADMITTED_EVIDENCE_REFERENCE: referenced record '{target_id}' is missing admission_state"
+            )
+    else:
+        state_str = getattr(raw_state, "value", str(raw_state)).strip().upper()
+        if state_str not in _ALLOWED_REFERENCE_ADMISSION_STATES:
+            raise ValueError(
+                f"STALE_OR_UNADMITTED_EVIDENCE_REFERENCE: '{target_id}' has disallowed admission_state '{state_str}' "
+                f"(allowed: {sorted(_ALLOWED_REFERENCE_ADMISSION_STATES)})"
             )
 
     field_path = ref_obj.get("_ref_field") or default_field
@@ -458,7 +524,12 @@ def resolve_evidence_reference(
             ledger_or_records,
             expected_session_id=expected_session_id,
             default_field=field_path,
+            allow_legacy_missing_session=allow_legacy_missing_session,
+            allow_legacy_missing_admission=allow_legacy_missing_admission,
+            max_depth=max_depth,
             _visited=visited,
+            _index=idx,
+            _depth=_depth + 1,
         )
     return resolved
 
@@ -468,28 +539,56 @@ def resolve_nested_evidence_references(
     ledger_or_records: Any,
     *,
     expected_session_id: Optional[str] = None,
+    allow_legacy_missing_session: bool = False,
+    allow_legacy_missing_admission: bool = False,
+    max_depth: int = _DEFAULT_MAX_REFERENCE_DEPTH,
     _visited: Optional[Set[str]] = None,
+    _index: Optional[Dict[str, Any]] = None,
+    _depth: int = 0,
 ) -> Any:
-    """Recursively resolve all canonical {'_ref_evidence_id': ...} markers in a serialized payload."""
+    """Recursively resolve all canonical {'_ref_evidence_id': ...} markers with bounded depth and O(1) index."""
+    if _depth > max_depth:
+        raise ValueError(f"MAX_REFERENCE_DEPTH_EXCEEDED: payload nesting exceeded max_depth={max_depth}")
+    idx = _index if _index is not None else _build_record_index(ledger_or_records)
+
     if is_evidence_reference(obj):
+        ref_id = _extract_valid_ref_id(obj)
         resolved = resolve_evidence_reference(
             obj,
             ledger_or_records,
             expected_session_id=expected_session_id,
+            allow_legacy_missing_session=allow_legacy_missing_session,
+            allow_legacy_missing_admission=allow_legacy_missing_admission,
+            max_depth=max_depth,
             _visited=_visited,
+            _index=idx,
+            _depth=_depth,
         )
         next_visited = set(_visited or ())
-        next_visited.add(obj["_ref_evidence_id"].strip())
+        next_visited.add(ref_id)
         return resolve_nested_evidence_references(
             resolved,
             ledger_or_records,
             expected_session_id=expected_session_id,
+            allow_legacy_missing_session=allow_legacy_missing_session,
+            allow_legacy_missing_admission=allow_legacy_missing_admission,
+            max_depth=max_depth,
             _visited=next_visited,
+            _index=idx,
+            _depth=_depth + 1,
         )
     if isinstance(obj, dict):
         return {
             k: resolve_nested_evidence_references(
-                v, ledger_or_records, expected_session_id=expected_session_id, _visited=_visited
+                v,
+                ledger_or_records,
+                expected_session_id=expected_session_id,
+                allow_legacy_missing_session=allow_legacy_missing_session,
+                allow_legacy_missing_admission=allow_legacy_missing_admission,
+                max_depth=max_depth,
+                _visited=_visited,
+                _index=idx,
+                _depth=_depth + 1,
             )
             if isinstance(v, _SECRET_STRIP_CONTAINERS)
             else v
@@ -498,7 +597,15 @@ def resolve_nested_evidence_references(
     if isinstance(obj, list):
         return [
             resolve_nested_evidence_references(
-                e, ledger_or_records, expected_session_id=expected_session_id, _visited=_visited
+                e,
+                ledger_or_records,
+                expected_session_id=expected_session_id,
+                allow_legacy_missing_session=allow_legacy_missing_session,
+                allow_legacy_missing_admission=allow_legacy_missing_admission,
+                max_depth=max_depth,
+                _visited=_visited,
+                _index=idx,
+                _depth=_depth + 1,
             )
             if isinstance(e, _SECRET_STRIP_CONTAINERS)
             else e
@@ -507,14 +614,21 @@ def resolve_nested_evidence_references(
     if isinstance(obj, tuple):
         return tuple(
             resolve_nested_evidence_references(
-                e, ledger_or_records, expected_session_id=expected_session_id, _visited=_visited
+                e,
+                ledger_or_records,
+                expected_session_id=expected_session_id,
+                allow_legacy_missing_session=allow_legacy_missing_session,
+                allow_legacy_missing_admission=allow_legacy_missing_admission,
+                max_depth=max_depth,
+                _visited=_visited,
+                _index=idx,
+                _depth=_depth + 1,
             )
             if isinstance(e, _SECRET_STRIP_CONTAINERS)
             else e
             for e in obj
         )
     return obj
-
 
 def canonicalize_receipt_value(val: Any) -> str:
     """Canonicalize values using RFC 8785 canonical JSON string.
@@ -2805,9 +2919,17 @@ class EvidenceLedger:
                 return True
             return False
 
-    def resolve_record_references(self, evidence_id: str) -> Dict[str, Any]:
+    def resolve_record_references(
+        self,
+        evidence_id: str,
+        *,
+        allow_legacy_missing_session: bool = False,
+        allow_legacy_missing_admission: bool = False,
+        max_depth: int = _DEFAULT_MAX_REFERENCE_DEPTH,
+    ) -> Dict[str, Any]:
         """Return a fully reconstructed dictionary for evidence_id with all _ref_evidence_id markers resolved."""
-        rec = _lookup_evidence_record(evidence_id, self)
+        idx = _build_record_index(self)
+        rec = idx.get(evidence_id)
         if rec is None:
             raise ValueError(f"UNRESOLVED_EVIDENCE_REFERENCE: evidence_id '{evidence_id}' not found in ledger")
         raw_dict = rec.to_dict()
@@ -2815,31 +2937,48 @@ class EvidenceLedger:
             raw_dict,
             self,
             expected_session_id=rec.session_id or self.session_id,
+            allow_legacy_missing_session=allow_legacy_missing_session,
+            allow_legacy_missing_admission=allow_legacy_missing_admission,
+            max_depth=max_depth,
             _visited={evidence_id},
+            _index=idx,
         )
 
-    def validate_evidence_references(self) -> None:
-        """Fail-closed validation that every _ref_evidence_id in every ledger record resolves cleanly."""
+    def validate_evidence_references(
+        self,
+        *,
+        allow_legacy_missing_session: bool = False,
+        allow_legacy_missing_admission: bool = False,
+        max_depth: int = _DEFAULT_MAX_REFERENCE_DEPTH,
+    ) -> None:
+        """Fail-closed O(N) validation that every _ref_evidence_id in every ledger record resolves cleanly."""
+        idx = _build_record_index(self)
         for rec in self._records:
             expected_sid = rec.session_id or self.session_id
-            stack: List[Any] = [rec.details, rec.provenance, rec.observation]
+            stack: List[Tuple[Any, int]] = [(rec.details, 0), (rec.provenance, 0), (rec.observation, 0)]
             while stack:
-                cur = stack.pop()
+                cur, depth = stack.pop()
+                if depth > max_depth:
+                    raise ValueError(f"MAX_REFERENCE_DEPTH_EXCEEDED: payload nesting exceeded max_depth={max_depth}")
                 if is_evidence_reference(cur):
                     resolve_evidence_reference(
                         cur,
                         self,
                         expected_session_id=expected_sid,
+                        allow_legacy_missing_session=allow_legacy_missing_session,
+                        allow_legacy_missing_admission=allow_legacy_missing_admission,
+                        max_depth=max_depth,
                         _visited={rec.evidence_id},
+                        _index=idx,
                     )
                 elif isinstance(cur, dict):
                     for v in cur.values():
                         if isinstance(v, _SECRET_STRIP_CONTAINERS):
-                            stack.append(v)
+                            stack.append((v, depth + 1))
                 elif isinstance(cur, (list, tuple)):
                     for e in cur:
                         if isinstance(e, _SECRET_STRIP_CONTAINERS):
-                            stack.append(e)
+                            stack.append((e, depth + 1))
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize full ledger to dictionary."""
@@ -3105,7 +3244,11 @@ class EvidenceLedger:
             except ImportError:
                 ledger.trust_store = None
 
-        ledger.validate_evidence_references()
+        is_legacy_ledger = str(getattr(ledger, "schema_version", "") or "").startswith(("0.", "1."))
+        ledger.validate_evidence_references(
+            allow_legacy_missing_session=is_legacy_ledger,
+            allow_legacy_missing_admission=is_legacy_ledger,
+        )
         return ledger
 
     @classmethod
