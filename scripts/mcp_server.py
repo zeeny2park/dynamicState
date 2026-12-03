@@ -337,6 +337,8 @@ def _format_mcp_payload(res: Any) -> str:
         if hint and "recovery_hint" not in data:
             data["recovery_hint"] = hint
 
+    if isinstance(data, dict) and ("report" in data or "conclusion" in data):
+        return json.dumps(data, ensure_ascii=False, default=str, separators=(",", ":"))
     return json.dumps(data, indent=2, ensure_ascii=False, default=str)
 
 

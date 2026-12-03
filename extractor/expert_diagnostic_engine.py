@@ -4994,6 +4994,15 @@ class AdaptiveInvestigationSession:
 
     def compare_hypotheses(self, hypothesis_ids: Optional[List[str]] = None) -> Dict[str, Any]:
         """Compares competing hypotheses side-by-side with explicit discrimination metrics."""
+        _cmp_idx = None
+        if self.ledger and hasattr(self.ledger, "validate_evidence_references"):
+            self.ledger.validate_evidence_references()
+            from .evidence_ledger import _build_record_index
+            _cmp_idx = _build_record_index(self.ledger._records)
+
+        def _res(val: Any) -> Any:
+            return self._resolve_compact_for_consumer(val, _index=_cmp_idx, compact_large_refs=True)
+
         all_hyps = {h.hypothesis_id: h for h in (self.active_hypotheses + self.rejected_hypotheses)}
 
         if hypothesis_ids and any(hid in all_hyps for hid in hypothesis_ids):
@@ -5009,7 +5018,7 @@ class AdaptiveInvestigationSession:
                         "status": h.status,
                         "supporting_evidence_count": len(h.supporting_evidence),
                         "contradicting_evidence_count": len(h.contradicting_evidence),
-                        "verification_results": h.verification_execution_results,
+                        "verification_results": _res(h.verification_execution_results),
                     })
             matched.sort(
                 key=lambda x: (
@@ -5037,7 +5046,7 @@ class AdaptiveInvestigationSession:
                 "investigation_id": self.investigation_id,
                 "compared_count": len(target_set),
                 "leading_hypothesis_id": comp_res.leading_hypothesis_id,
-                "hypotheses": comp_res.ranked_hypotheses,
+                "hypotheses": _res(comp_res.ranked_hypotheses),
                 "discrimination_rationale": comp_res.discrimination_rationale,
                 "eliminated_alternatives": comp_res.eliminated_alternatives,
                 "unresolved_uncertainties": comp_res.unresolved_uncertainties,
@@ -5058,7 +5067,7 @@ class AdaptiveInvestigationSession:
                     "status": h.status,
                     "supporting_evidence_count": len(h.supporting_evidence),
                     "contradicting_evidence_count": len(h.contradicting_evidence),
-                    "verification_results": h.verification_execution_results,
+                    "verification_results": _res(h.verification_execution_results),
                 })
 
         matched.sort(

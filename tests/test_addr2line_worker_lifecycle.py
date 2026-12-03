@@ -214,5 +214,135 @@ class TestPersistentAddr2LineLifecycle(unittest.TestCase):
                 w.close()
 
 
+    def test_06_toctou_replace_between_identity_check_and_startup_discards_and_retries(self):
+        """P0 TOCTOU: replacing ELF between pre-start identity check and Popen must retire worker and never return stale data."""
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_t6_") as td:
+            v1 = _compile_c(td, "t6_v1", "int sym_old_t6(void){return 1;}\nint main(void){return sym_old_t6();}\n")
+            v2 = _compile_c(td, "t6_v2", "int pad_t6(int a){return a+5;}\nint sym_new_t6(void){return pad_t6(2);}\nint main(void){return sym_new_t6();}\n")
+            target = os.path.join(td, "app_t6")
+            shutil.copy2(v1, target)
+            pc_v1 = _symbol_pc(target, "sym_old_t6")
+
+            w1 = _get_addr2line_worker(target)
+            self.assertIsNotNone(w1)
+
+            barrier = threading.Barrier(2)
+            replaced = threading.Event()
+
+            def _replacer():
+                barrier.wait(timeout=5.0)
+                tmp = os.path.join(td, "app_t6.new")
+                shutil.copy2(v2, tmp)
+                os.replace(tmp, target)
+                replaced.set()
+
+            def _before_start_hook():
+                barrier.wait(timeout=5.0)
+                self.assertTrue(replaced.wait(timeout=5.0))
+
+            w1._on_before_start = _before_start_hook
+            t = threading.Thread(target=_replacer)
+            t.start()
+            res = w1.query(pc_v1, timeout_s=10.0)
+            t.join(timeout=5.0)
+
+            self.assertIsNone(res, "Worker started after ELF replacement must discard result and return None")
+            self.assertTrue(w1._retired)
+            self.assertIsNone(w1._proc)
+
+            # Fresh lookup via DwarfIndex must cleanly resolve against the new ELF v2
+            pc_v2 = _symbol_pc(target, "sym_new_t6")
+            idx = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            r2 = idx.resolve_source_line(pc_v2)
+            self.assertIsNotNone(r2)
+            self.assertIn("t6_v2.c", r2["file"])
+
+    def test_07_toctou_replace_while_query_in_flight_discards_stale_response(self):
+        """P0 TOCTOU: replacing ELF while a query is in flight must discard the response and retire the worker."""
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_t7_") as td:
+            v1 = _compile_c(td, "t7_v1", "int sym_old_t7(void){return 1;}\nint main(void){return sym_old_t7();}\n")
+            v2 = _compile_c(td, "t7_v2", "int pad_t7(int a){return a+9;}\nint sym_new_t7(void){return pad_t7(3);}\nint main(void){return sym_new_t7();}\n")
+            target = os.path.join(td, "app_t7")
+            shutil.copy2(v1, target)
+            pc_v1 = _symbol_pc(target, "sym_old_t7")
+
+            w1 = _get_addr2line_worker(target)
+            # Warm up worker first
+            self.assertIn("sym_old_t7", w1.query(pc_v1, timeout_s=10.0)[0])
+
+            barrier = threading.Barrier(2)
+            replaced = threading.Event()
+
+            def _replacer():
+                barrier.wait(timeout=5.0)
+                tmp = os.path.join(td, "app_t7.new")
+                shutil.copy2(v2, tmp)
+                os.replace(tmp, target)
+                replaced.set()
+
+            def _in_flight_hook():
+                barrier.wait(timeout=5.0)
+                self.assertTrue(replaced.wait(timeout=5.0))
+
+            w1._on_in_flight = _in_flight_hook
+            t = threading.Thread(target=_replacer)
+            t.start()
+            res = w1.query(pc_v1, timeout_s=10.0)
+            t.join(timeout=5.0)
+
+            self.assertIsNone(res, "In-flight query whose ELF changed before return must be discarded")
+            self.assertTrue(w1._retired)
+            self.assertIsNone(w1._proc)
+
+    def test_08_same_inode_same_size_restored_mtime_content_change_invalidates_cache(self):
+        """P0 content identity: same inode + exact same byte size + restored mtime_ns with changed ELF must invalidate worker & line cache."""
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_t8_") as td:
+            v1 = _compile_c(td, "t8_v1", "int sym_same_sz_1(void){return 10;}\nint main(void){return sym_same_sz_1();}\n")
+            v2 = _compile_c(td, "t8_v2", "int sym_same_sz_2(void){return 20;}\nint main(void){return sym_same_sz_2();}\n")
+            with open(v1, "rb") as _f: d1 = _f.read()
+            with open(v2, "rb") as _f: d2 = _f.read()
+            max_sz = max(len(d1), len(d2))
+            d1_pad = d1 + b"\x00" * (max_sz - len(d1))
+            d2_pad = d2 + b"\x00" * (max_sz - len(d2))
+
+            target = os.path.join(td, "same_stat_app")
+            with open(target, "wb") as f:
+                f.write(d1_pad)
+            os.chmod(target, 0o755)
+            st_before = os.stat(target)
+
+            idx = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            pc1 = _symbol_pc(target, "sym_same_sz_1")
+            w1 = _get_addr2line_worker(target)
+            r1 = idx.resolve_source_line(pc1)
+            self.assertIsNotNone(r1)
+            self.assertIn("t8_v1.c", r1["file"])
+
+            # Overwrite IN PLACE (same inode, exact same byte size) and RESTORE exact original mtime_ns
+            with open(target, "r+b") as f:
+                f.seek(0)
+                f.write(d2_pad)
+                f.flush()
+            os.utime(target, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            st_after = os.stat(target)
+            self.assertEqual(st_before.st_ino, st_after.st_ino)
+            self.assertEqual(st_before.st_size, st_after.st_size)
+            self.assertEqual(st_before.st_mtime_ns, st_after.st_mtime_ns)
+
+            # Worker and DwarfIndex._line_cache MUST invalidate via content fingerprint & Build ID
+            w2 = _get_addr2line_worker(target)
+            self.assertIsNot(w1, w2)
+            self.assertTrue(w1._retired)
+            pc2 = _symbol_pc(target, "sym_same_sz_2")
+            r2 = idx.resolve_source_line(pc2)
+            self.assertIsNotNone(r2)
+            self.assertIn("t8_v2.c", r2["file"])
+
 if __name__ == "__main__":
     unittest.main()
