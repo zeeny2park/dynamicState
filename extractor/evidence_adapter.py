@@ -91,16 +91,25 @@ VOLATILE_PAYLOAD_KEYS = {
 }
 
 
+_VOLATILE_CONTAINERS = (dict, list, tuple)
+
+
 def strip_volatile_fields(data: Any) -> Any:
     """Recursively removes volatile timestamps, latencies, and random IDs for semantic hashing."""
-    if isinstance(data, dict):
-        return {
-            str(k): strip_volatile_fields(v)
-            for k, v in sorted(data.items(), key=lambda x: str(x[0]))
-            if str(k) not in VOLATILE_PAYLOAD_KEYS
-        }
-    if isinstance(data, (list, tuple)):
-        return [strip_volatile_fields(x) for x in data]
+    t = type(data)
+    if t is dict or isinstance(data, dict):
+        volatile = VOLATILE_PAYLOAD_KEYS
+        containers = _VOLATILE_CONTAINERS
+        out = {}
+        for k, v in sorted(data.items(), key=lambda x: str(x[0])):
+            sk = k if type(k) is str else str(k)
+            if sk in volatile:
+                continue
+            out[sk] = strip_volatile_fields(v) if isinstance(v, containers) else v
+        return out
+    if t is list or t is tuple or isinstance(data, (list, tuple)):
+        containers = _VOLATILE_CONTAINERS
+        return [strip_volatile_fields(x) if isinstance(x, containers) else x for x in data]
     return data
 
 

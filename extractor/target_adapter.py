@@ -3095,6 +3095,7 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         "pt_loads_scanned",
         "pt_loads_total",
     )
+    _ELF_EXTRA_IDENTITY_KEYS = ("elf_class", "endianness")
 
     @staticmethod
     def _is_valid_start_time(st: str) -> bool:
@@ -3221,7 +3222,16 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
             target["build_id"] = None
             target["elf_type"] = "unknown"
             target["pt_loads"] = []
+            target.pop("elf_class", None)
+            target.pop("endianness", None)
             return
+
+        for extra_k in ("elf_class", "endianness"):
+            val = source.get(extra_k)
+            if val and str(val).strip().lower() != "unknown":
+                target[extra_k] = str(val).strip()
+            elif identity_changed:
+                target.pop(extra_k, None)
 
         src_bid = str(source.get("build_id") or "").strip() or None
         src_elf_type = str(source.get("elf_type") or "").strip() or None
@@ -3523,13 +3533,15 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         self._liveness_cache[pid] = (now, not bool(snap.get("terminated")))
         if isinstance(ident, dict) and ident:
             ident_copy = dict(ident)
-            for k in ("elf_identity_status", *self._ELF_TRUNCATION_KEYS):
+            for k in ("elf_identity_status", *self._ELF_TRUNCATION_KEYS, *self._ELF_EXTRA_IDENTITY_KEYS):
                 if ident_copy.get(k) is None and snap.get(k) is not None:
                     ident_copy[k] = snap[k]
             if ident_copy.get("elf_identity_status") == "INVALID_ELF":
                 ident_copy["build_id"] = None
                 ident_copy["elf_type"] = "unknown"
                 ident_copy["pt_loads"] = []
+                ident_copy.pop("elf_class", None)
+                ident_copy.pop("endianness", None)
             self._last_identity_cache[pid] = (now, ident_copy)
             self._ident_seen.add(pid)
             self._pinned_identities[pid] = dict(ident_copy)
@@ -3688,6 +3700,11 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         for k in self._ELF_TRUNCATION_KEYS:
             if snap_payload.get(k) is not None:
                 ident_dict[k] = snap_payload[k]
+        if snap_elf_status != "INVALID_ELF":
+            for k in self._ELF_EXTRA_IDENTITY_KEYS:
+                val = snap_payload.get(k)
+                if val and str(val).strip().lower() != "unknown":
+                    ident_dict[k] = str(val).strip()
         bundle = {
             "host": self.target_host(),
             "pid": int(pid),
@@ -3724,7 +3741,7 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                     "pt_loads": snap.get("pt_loads") if isinstance(snap.get("pt_loads"), list) else None,
                     "hdr": None,
                 }
-                for k in self._ELF_TRUNCATION_KEYS:
+                for k in (*self._ELF_TRUNCATION_KEYS, *self._ELF_EXTRA_IDENTITY_KEYS):
                     if snap.get(k) is not None:
                         out[k] = snap[k]
                 return out
@@ -3750,7 +3767,7 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                         "pt_loads": payload.get("pt_loads") if isinstance(payload.get("pt_loads"), list) else None,
                         "hdr": hdr,
                     }
-                    for k in self._ELF_TRUNCATION_KEYS:
+                    for k in (*self._ELF_TRUNCATION_KEYS, *self._ELF_EXTRA_IDENTITY_KEYS):
                         if payload.get(k) is not None:
                             out[k] = payload[k]
                     return out
@@ -3806,7 +3823,7 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         ent = self._exe_cache.get(key) if fp else None
         if ent is not None or hdr is None:
             return ent
-        ent = {"hdr": hdr, "arch": "unknown", "elf_type": "unknown", "build_id": None, "pt_loads": []}
+        ent = {"hdr": hdr, "arch": "unknown", "elf_type": "unknown", "elf_class": None, "endianness": None, "build_id": None, "pt_loads": []}
         if len(hdr) >= 64:
             try:
                 with tempfile.NamedTemporaryFile(prefix="rem_elf_", suffix=".tmp", delete=False) as tf:
@@ -3815,8 +3832,8 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
                     tmp_name = tf.name
                 try:
                     ident = inspect_elf(tmp_name)
-                    ent.update(arch=ident.architecture, elf_type=ident.elf_type, build_id=ident.build_id,
-                               pt_loads=ident.pt_loads)
+                    ent.update(arch=ident.architecture, elf_type=ident.elf_type, elf_class=ident.elf_class,
+                               endianness=ident.endianness, build_id=ident.build_id, pt_loads=ident.pt_loads)
                 finally:
                     if os.path.exists(tmp_name):
                         os.remove(tmp_name)
@@ -3973,6 +3990,11 @@ class RemoteSshTargetAdapter(TargetExecutionAdapter):
         for k in self._ELF_TRUNCATION_KEYS:
             if pr.get(k) is not None:
                 res_ident[k] = pr[k]
+        if elf_status != "INVALID_ELF":
+            for k in self._ELF_EXTRA_IDENTITY_KEYS:
+                val = (ent or {}).get(k) or pr.get(k)
+                if val and str(val).strip().lower() != "unknown":
+                    res_ident[k] = str(val).strip()
         if start_time and exe:
             self._last_identity_cache[int(pid)] = (time.monotonic(), dict(res_ident))
         return res_ident

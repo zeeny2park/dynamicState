@@ -308,6 +308,9 @@ SENSITIVE_SECRET_FIELD_NAMES = frozenset({
 })
 
 
+_SECRET_STRIP_CONTAINERS = (dict, list, tuple)
+
+
 def strip_sensitive_session_secrets(obj: Any) -> Any:
     """Recursively strip raw session secrets, capability keys, and bearer tokens from data structures.
 
@@ -315,17 +318,25 @@ def strip_sensitive_session_secrets(obj: Any) -> Any:
     through nested dictionary or list structures, without removing legitimate fields
     such as 'token_sig', 'receipt_signature', 'secret_sauce', or 'shared_secret_id'.
     """
-    if isinstance(obj, dict):
+    t = type(obj)
+    if t is dict or isinstance(obj, dict):
         cleaned = {}
+        secret_names = SENSITIVE_SECRET_FIELD_NAMES
+        containers = _SECRET_STRIP_CONTAINERS
         for k, v in obj.items():
-            if isinstance(k, str) and k.strip().lower() in SENSITIVE_SECRET_FIELD_NAMES:
-                continue
-            cleaned[k] = strip_sensitive_session_secrets(v)
+            if type(k) is str or isinstance(k, str):
+                if k in secret_names:
+                    continue
+                if (not k.islower() or (k and (k[0].isspace() or k[-1].isspace()))) and k.strip().lower() in secret_names:
+                    continue
+            cleaned[k] = strip_sensitive_session_secrets(v) if isinstance(v, containers) else v
         return cleaned
-    elif isinstance(obj, list):
-        return [strip_sensitive_session_secrets(elem) for elem in obj]
-    elif isinstance(obj, tuple):
-        return tuple(strip_sensitive_session_secrets(elem) for elem in obj)
+    if t is list or isinstance(obj, list):
+        containers = _SECRET_STRIP_CONTAINERS
+        return [strip_sensitive_session_secrets(e) if isinstance(e, containers) else e for e in obj]
+    if t is tuple or isinstance(obj, tuple):
+        containers = _SECRET_STRIP_CONTAINERS
+        return tuple(strip_sensitive_session_secrets(e) if isinstance(e, containers) else e for e in obj)
     return obj
 
 
@@ -2607,7 +2618,9 @@ class EvidenceLedger:
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize full ledger to dictionary."""
-        data = {
+        # Each record's to_dict() already strips sensitive session secrets; strip only non-record metadata
+        # to avoid a redundant O(N) deep recursive pass over large evidence payloads.
+        meta: Dict[str, Any] = {
             "schema_version": self.schema_version,
             "session_id": self.session_id,
             "created_at": self.created_at,
@@ -2617,11 +2630,12 @@ class EvidenceLedger:
             "operation_to_evidence_ids": {k: list(v) for k, v in getattr(self, "_operation_to_evidence_ids", {}).items()},
             "operation_to_receipt_id": dict(getattr(self, "_operation_to_receipt_id", {})),
             "used_operation_ids": getattr(self, "_used_operation_ids", {}),
-            "records": [r.to_dict() for r in self._records],
         }
         if getattr(self, "target_identity", None) is not None:
-            data["target_identity"] = self.target_identity
-        return strip_sensitive_session_secrets(data)
+            meta["target_identity"] = self.target_identity
+        data = strip_sensitive_session_secrets(meta)
+        data["records"] = [r.to_dict() for r in self._records]
+        return data
 
     def to_json(self, indent: Optional[int] = 2) -> str:
         """Serialize ledger to JSON string."""

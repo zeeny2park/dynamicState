@@ -574,5 +574,156 @@ class TestRemoteElfIdentityCacheIntegrity(unittest.TestCase):
         self.assertFalse(res_same_ver["is_ambiguous"])
         self.assertEqual(res_same_ver["load_bias"], 0x7f0000000000)
 
+    def test_10_companion_elf_class_endianness_elf_type_mismatch_rejected(self):
+        """Companion metadata must be rejected when elf_class, endianness, elf_type, or architecture mismatches."""
+        mappings = [
+            {"start_int": 0x555555554000, "end_int": 0x555555556000, "offset_int": 0, "is_executable": True, "pathname": "/opt/app"},
+        ]
+        base_comp = BinaryIdentity(
+            path="/debug/app.debug",
+            elf_class="ELF64",
+            architecture="x86_64",
+            endianness="little",
+            build_id="aabbccddeeff00112233445566778899aabbccdd",
+            elf_type="ET_DYN",
+            pt_loads=[{"p_offset": 0, "p_vaddr": 0, "p_memsz": 4096, "p_filesz": 4096, "p_flags": 5}],
+        )
+        base_rt = {
+            "executable": "/opt/app",
+            "architecture": "x86_64",
+            "elf_class": "ELF64",
+            "endianness": "little",
+            "elf_type": "ET_DYN",
+            "elf_identity_status": "OK",
+            "build_id": "aabbccddeeff00112233445566778899aabbccdd",
+            "pt_loads": [{"p_offset": 0, "p_vaddr": 0, "p_memsz": 4096, "p_filesz": 4096, "p_flags": 5}],
+        }
+
+        # Exact match across all 5 attributes -> unambiguous load bias
+        ok_res = calculate_load_bias(base_comp, base_rt, mappings)
+        self.assertFalse(ok_res["is_ambiguous"])
+        self.assertEqual(ok_res["load_bias"], 0x555555554000)
+
+        mismatches = [
+            ("elf_class", dict(base_rt, elf_class="ELF32"), "ELF class mismatch"),
+            ("endianness", dict(base_rt, endianness="big"), "endianness mismatch"),
+            ("elf_type", dict(base_rt, elf_type="ET_EXEC"), "ELF type mismatch"),
+            ("architecture", dict(base_rt, architecture="aarch64"), "architecture mismatch"),
+        ]
+        for label, rt_bad, expected_substr in mismatches:
+            with self.subTest(mismatch=label):
+                res = calculate_load_bias(base_comp, rt_bad, mappings)
+                self.assertTrue(res["is_ambiguous"])
+                self.assertEqual(res["verified_segments"], 0)
+                self.assertFalse(res.get("companion_identity_verified", True))
+                self.assertIn(expected_substr, res["ambiguity_reason"])
+
+    def test_11_process_termination_and_restart_same_pid_clears_stale_cache(self):
+        """TARGET_TERMINATED followed by a new process on the same PID must never inherit pre-termination ELF cache."""
+        pid = 9393
+        seq = [
+            {
+                "success": True,
+                "stat": _make_stat(pid, "svc_old", 90001),
+                "exe": "/opt/svc_old",
+                "exe_fp": "901:4096:1700000901",
+                "boot_id": "boot-term",
+                "machine": "aarch64",
+                "elf_class": "ELF64",
+                "endianness": "little",
+                "build_id": "1111aaaa2222bbbb3333cccc4444dddd5555eeee",
+                "elf_type": "ET_DYN",
+                "elf_identity_status": "OK",
+                "pt_loads": [{"p_offset": 0, "p_vaddr": 0, "p_memsz": 4096, "p_filesz": 4096, "p_flags": 5}],
+            },
+            {"success": False, "error": "TARGET_TERMINATED"},
+            {
+                "success": True,
+                "stat": _make_stat(pid, "svc_new", 90099),
+                "exe": "/opt/svc_new",
+                "exe_fp": "902:8192:1700000999",
+                "boot_id": "boot-term",
+                "machine": "aarch64",
+                "elf_class": "ELF64",
+                "endianness": "little",
+                "build_id": None,
+                "elf_type": "ET_EXEC",
+                "elf_identity_status": "UNAVAILABLE",
+                "pt_loads": [{"p_offset": 0, "p_vaddr": 0x400000, "p_memsz": 8192, "p_filesz": 8192, "p_flags": 5}],
+            },
+        ]
+        idx = {"i": 0}
+
+        def fake_daemon(cmd: str):
+            if cmd.startswith("SNAPSHOT "):
+                r = seq[min(idx["i"], len(seq) - 1)]
+                idx["i"] += 1
+                return dict(r)
+            return None
+
+        ad = self._make_adapter(daemon_handler=fake_daemon)
+        ad.prefetch_snapshot(pid, force=True)
+        id1 = ad.get_process_identity(pid, force=False)
+        self.assertEqual(id1["build_id"], "1111aaaa2222bbbb3333cccc4444dddd5555eeee")
+        self.assertEqual(id1.get("elf_class"), "ELF64")
+        self.assertEqual(id1.get("endianness"), "little")
+
+        # Process terminates -> caches cleared
+        s_term = ad.prefetch_snapshot(pid, force=True)
+        self.assertIsNone(s_term)
+        self.assertNotIn(pid, ad._last_identity_cache)
+        self.assertNotIn(pid, ad._ident_seen)
+
+        # Restarted process reuses same PID -> gets fresh identity with zero stale build_id
+        s_new = ad.prefetch_snapshot(pid, force=True)
+        self.assertIsNotNone(s_new)
+        id2 = ad.get_process_identity(pid, force=False)
+        self.assertEqual(id2["start_time"], "90099")
+        self.assertEqual(id2["executable"], "/opt/svc_new")
+        self.assertIsNone(id2["build_id"])
+        self.assertEqual(id2["elf_type"], "ET_EXEC")
+
+    def test_12_mixed_partial_snapshot_domain_refresh_isolates_maps_and_threads(self):
+        """Partial-domain refresh must preserve maps for confirmed same-process, but drop stale maps if identity fields go missing."""
+        pid = 9494
+        shell_outputs = [
+            (
+                "@@BOOT\nboot-mix\n@@MACHINE\nx86_64\n@@EXE\n/opt/mix\n@@FP\n50:100:10\n"
+                f"@@STAT\n{_make_stat(pid, 'mix', 95001)}\n@@MAPS\n550000-551000 r-xp 0 0:0 0 /opt/mix\n@@END\n"
+            ),
+            # Same process, partial domain ('threads') with matching identity -> keeps maps
+            (
+                "@@BOOT\nboot-mix\n@@MACHINE\nx86_64\n@@EXE\n/opt/mix\n@@FP\n50:100:10\n"
+                f"@@STAT\n{_make_stat(pid, 'mix', 95001)}\n@@TASKS\n@@T {pid}\n@@END\n"
+            ),
+            # Subsequent partial domain ('fds') missing boot_id -> unverified identity, MUST drop stale maps
+            (
+                "@@BOOT\n\n@@MACHINE\nx86_64\n@@EXE\n/opt/mix\n@@FP\n50:100:10\n"
+                f"@@STAT\n{_make_stat(pid, 'mix', 95001)}\n@@FDS\n0 -> /dev/null\n@@END\n"
+            ),
+        ]
+        n = {"i": 0}
+
+        def fake_ssh(_argv, _t):
+            out = shell_outputs[min(n["i"], len(shell_outputs) - 1)]
+            n["i"] += 1
+            return 0, out, ""
+
+        ad = RemoteSshTargetAdapter(
+            host="127.0.0.1",
+            user="tester",
+            collector_path=None,
+            use_daemon=False,
+            command_runner=fake_ssh,
+        )
+        s1 = ad.prefetch_snapshot(pid, force=True, domains={"basic", "maps"})
+        self.assertIn("/opt/mix", s1.get("maps", ""))
+
+        s2 = ad.prefetch_snapshot(pid, force=False, domains={"basic", "threads"})
+        self.assertIn("/opt/mix", s2.get("maps", ""))
+
+        s3 = ad.prefetch_snapshot(pid, force=False, domains={"basic", "fds"})
+        self.assertNotIn("/opt/mix", str(s3.get("maps") or ""))
+
 if __name__ == "__main__":
     unittest.main()

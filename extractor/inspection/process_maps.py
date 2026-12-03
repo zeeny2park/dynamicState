@@ -37,6 +37,9 @@ def calculate_load_bias(
     rt_phdrs_truncated = False
     rt_build_id = ""
     rt_arch = ""
+    rt_elf_class = ""
+    rt_endianness = ""
+    rt_elf_type = ""
     rt_identity_verified = False
     if runtime_identity:
         if isinstance(runtime_identity, dict):
@@ -45,6 +48,9 @@ def calculate_load_bias(
             rt_phdrs_truncated = bool(runtime_identity.get("phdrs_truncated"))
             rt_build_id = str(runtime_identity.get("build_id") or "").strip().lower()
             rt_arch = str(runtime_identity.get("architecture") or "").strip().lower()
+            rt_elf_class = str(runtime_identity.get("elf_class") or "").strip().upper()
+            rt_endianness = str(runtime_identity.get("endianness") or "").strip().lower()
+            rt_elf_type = str(runtime_identity.get("elf_type") or "").strip().upper()
             rt_identity_verified = bool(runtime_identity.get("companion_identity_verified"))
         else:
             rt_status = getattr(runtime_identity, "elf_identity_status", None)
@@ -52,24 +58,48 @@ def calculate_load_bias(
             rt_phdrs_truncated = bool(getattr(runtime_identity, "phdrs_truncated", False))
             rt_build_id = str(getattr(runtime_identity, "build_id", "") or "").strip().lower()
             rt_arch = str(getattr(runtime_identity, "architecture", "") or "").strip().lower()
+            rt_elf_class = str(getattr(runtime_identity, "elf_class", "") or "").strip().upper()
+            rt_endianness = str(getattr(runtime_identity, "endianness", "") or "").strip().lower()
+            rt_elf_type = str(getattr(runtime_identity, "elf_type", "") or "").strip().upper()
             rt_identity_verified = bool(getattr(runtime_identity, "companion_identity_verified", False))
 
     has_companion_pt_loads = bool(companion_identity and companion_identity.pt_loads)
     comp_build_id = str(getattr(companion_identity, "build_id", "") or "").strip().lower() if companion_identity else ""
     comp_arch = str(getattr(companion_identity, "architecture", "") or "").strip().lower() if companion_identity else ""
+    comp_elf_class = str(getattr(companion_identity, "elf_class", "") or "").strip().upper() if companion_identity else ""
+    comp_endianness = str(getattr(companion_identity, "endianness", "") or "").strip().lower() if companion_identity else ""
+    comp_elf_type = str(getattr(companion_identity, "elf_type", "") or "").strip().upper() if companion_identity else ""
 
     companion_trusted = False
     companion_reject_reason: Optional[str] = None
+    companion_hard_mismatch = False
     if companion_identity is not None:
         if comp_arch and rt_arch and comp_arch != "unknown" and rt_arch != "unknown" and comp_arch != rt_arch:
             companion_reject_reason = f"Companion architecture mismatch ({comp_arch} != {rt_arch})"
+            companion_hard_mismatch = True
+        elif comp_elf_class and rt_elf_class and comp_elf_class != "UNKNOWN" and rt_elf_class != "UNKNOWN" and comp_elf_class != rt_elf_class:
+            companion_reject_reason = f"Companion ELF class mismatch ({comp_elf_class} != {rt_elf_class})"
+            companion_hard_mismatch = True
+        elif comp_endianness and rt_endianness and comp_endianness != "unknown" and rt_endianness != "unknown" and comp_endianness != rt_endianness:
+            companion_reject_reason = f"Companion endianness mismatch ({comp_endianness} != {rt_endianness})"
+            companion_hard_mismatch = True
+        elif (
+            rt_status != "INVALID_ELF"
+            and comp_elf_type and rt_elf_type
+            and comp_elf_type != "UNKNOWN" and rt_elf_type != "UNKNOWN"
+            and comp_elf_type != rt_elf_type
+        ):
+            companion_reject_reason = f"Companion ELF type mismatch ({comp_elf_type} != {rt_elf_type})"
+            companion_hard_mismatch = True
         elif comp_build_id and rt_build_id:
             if comp_build_id == rt_build_id:
                 companion_trusted = True
             else:
                 companion_reject_reason = f"Companion Build ID mismatch ({comp_build_id} != {rt_build_id})"
+                companion_hard_mismatch = True
         elif comp_build_id or rt_build_id:
             companion_reject_reason = "Companion/runtime Build ID missing on one side; identity cannot be verified"
+            companion_hard_mismatch = bool(rt_status == "INVALID_ELF" or rt_pt_truncated or rt_phdrs_truncated)
         elif rt_identity_verified:
             companion_trusted = True
         elif rt_status == "INVALID_ELF" or rt_pt_truncated or rt_phdrs_truncated:
@@ -96,7 +126,7 @@ def calculate_load_bias(
                 "companion_identity_verified": False,
             }
 
-    if companion_identity is not None and companion_reject_reason and (comp_build_id and rt_build_id):
+    if companion_identity is not None and companion_hard_mismatch and companion_reject_reason:
         return {
             "load_bias": 0,
             "load_bias_hex": "0x0",
