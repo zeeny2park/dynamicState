@@ -310,50 +310,133 @@ class DwarfIndex:
         if link_time_pc <= 0 or not path or not os.path.isfile(path):
             return None
         path = os.path.abspath(path)  # never depend on the caller's cwd
-        cur_ident = _stat_file_identity(path, known_build_id=getattr(self, "build_id", None))
-        prev_ident = self.__dict__.get("_line_cache_ident")
-        if cur_ident is not None and prev_ident is not None and cur_ident != prev_ident:
-            self.__dict__["_line_cache"] = {}
-        if cur_ident is not None:
-            self.__dict__["_line_cache_ident"] = cur_ident
-        cache = self.__dict__.setdefault("_line_cache", {})
-        if link_time_pc in cache:
-            return cache[link_time_pc]
+        cache_lock = self.__dict__.setdefault("_line_cache_lock", threading.Lock())
+        known_bid = getattr(self, "build_id", None)
+
+        # Optional deterministic test hooks on DwarfIndex (None in production)
+        on_before_fallback = self.__dict__.get("_on_before_fallback")
+        on_during_fallback = self.__dict__.get("_on_during_fallback")
+        on_before_cache = self.__dict__.get("_on_before_cache")
+        max_retries = int(self.__dict__.get("_addr2line_max_retries", _ADDR2LINE_MAX_RETRIES))
+
         res: Optional[Dict[str, Any]] = None
-        definitive = False  # only a completed addr2line run may be memoised; timeouts/OS errors must be retried
+        definitive = False  # ONLY true for a completed, identity-verified addr2line result
         out: Optional[List[str]] = None
-        for _attempt in range(2):
-            try:
-                worker = _get_addr2line_worker(path, build_id=getattr(self, "build_id", None))
-                out = worker.query(link_time_pc, timeout_s=15.0) if worker is not None else None
-                if out is not None:
-                    definitive = True
-                    # Re-check disk identity after query to update _line_cache_ident cleanly
-                    post_ident = _stat_file_identity(path, known_build_id=getattr(self, "build_id", None))
-                    if post_ident is not None:
-                        self.__dict__["_line_cache_ident"] = post_ident
-                    break
-                if worker is not None and worker._retired:
+        verified_ident: Optional[Tuple[str, int, int, int, int, int, str, str]] = None
+
+        for _attempt in range(max(1, max_retries)):
+            ident_before = _stat_file_identity(path, known_build_id=known_bid)
+            if ident_before is None:
+                return None  # file missing or unstable; never negatively cache
+
+            with cache_lock:
+                prev_ident = self.__dict__.get("_line_cache_ident")
+                if prev_ident is not None and prev_ident != ident_before:
                     self.__dict__["_line_cache"] = {}
-                    continue  # ELF replaced mid-flight -> retry once on freshly keyed worker
-                break
+                self.__dict__["_line_cache_ident"] = ident_before
+                cache = self.__dict__.setdefault("_line_cache", {})
+                if link_time_pc in cache:
+                    return cache[link_time_pc]
+
+            # 1. Persistent worker attempt
+            worker = None
+            worker_out: Optional[List[str]] = None
+            worker_retired_mid_flight = False
+            try:
+                worker = _get_addr2line_worker(path, build_id=known_bid)
+                if worker is not None:
+                    if worker.file_identity != ident_before:
+                        worker.retire()
+                        worker_retired_mid_flight = True
+                    else:
+                        worker_out = worker.query(link_time_pc, timeout_s=15.0)
+                        worker_retired_mid_flight = bool(worker._retired)
             except Exception:
-                out = None
+                worker_out = None
+
+            if worker_out is not None:
+                # Revalidate identity before accepting persistent worker response
+                ident_after = _stat_file_identity(path, known_build_id=known_bid)
+                if ident_after != ident_before:
+                    if worker is not None:
+                        worker.retire()
+                    with cache_lock:
+                        self.__dict__["_line_cache"] = {}
+                        if ident_after is not None:
+                            self.__dict__["_line_cache_ident"] = ident_after
+                    continue  # ELF replaced -> discard and retry against new ELF
+                out = worker_out
+                definitive = True
+                verified_ident = ident_after
                 break
-        if not definitive:
+
+            # Persistent worker returned None: distinguish ELF replacement from infrastructure error
+            ident_mid = _stat_file_identity(path, known_build_id=known_bid)
+            if worker_retired_mid_flight or ident_mid != ident_before:
+                if worker is not None:
+                    worker.retire()
+                with cache_lock:
+                    self.__dict__["_line_cache"] = {}
+                    if ident_mid is not None:
+                        self.__dict__["_line_cache_ident"] = ident_mid
+                continue  # ELF replaced -> retry on freshly keyed worker, never fall through with stale identity
+
+            # 2. One-shot fallback under the EXACT SAME identity contract
+            if callable(on_before_fallback):
+                on_before_fallback()
+            ident_pre_fb = _stat_file_identity(path, known_build_id=known_bid)
+            if ident_pre_fb != ident_before:
+                with cache_lock:
+                    self.__dict__["_line_cache"] = {}
+                    if ident_pre_fb is not None:
+                        self.__dict__["_line_cache_ident"] = ident_pre_fb
+                continue  # replaced right before fallback -> retry
+
+            fb_out: Optional[List[str]] = None
+            fb_ok = False
             for timeout in (15, 60):
                 try:
-                    proc = subprocess.run(["addr2line", "-i", "-f", "-C", "-e", path, f"0x{link_time_pc:x}"],
-                                          capture_output=True, text=True, timeout=timeout,
-                                          cwd=os.path.dirname(path) or None)
+                    proc = subprocess.run(
+                        ["addr2line", "-i", "-f", "-C", "-e", path, f"0x{link_time_pc:x}"],
+                        capture_output=True, text=True, timeout=timeout,
+                        cwd=os.path.dirname(path) or None,
+                    )
                 except subprocess.TimeoutExpired:
-                    continue  # loaded host: retry once with a longer budget
+                    continue  # timeout is infrastructure error, never negatively cached
                 except Exception:
+                    break  # missing addr2line / OS error -> infrastructure error, never negatively cached
+                if callable(on_during_fallback):
+                    on_during_fallback()
+                if proc.returncode != 0:
+                    # Non-zero exit is an infrastructure/tool error, NOT a definitive no-line result
                     break
-                definitive = True
-                out = proc.stdout.splitlines() if proc.returncode == 0 else []
+                lines = proc.stdout.splitlines()
+                # Valid addr2line -i -f -C output is always non-empty even pairs of (func, file:line)
+                if not lines or (len(lines) % 2) != 0:
+                    # Malformed/truncated output -> infrastructure error, never negatively cached
+                    break
+                fb_out = lines
+                fb_ok = True
                 break
-        if definitive and out is not None:
+
+            ident_after_fb = _stat_file_identity(path, known_build_id=known_bid)
+            if ident_after_fb != ident_before:
+                # ELF replaced during one-shot fallback -> discard and retry
+                with cache_lock:
+                    self.__dict__["_line_cache"] = {}
+                    if ident_after_fb is not None:
+                        self.__dict__["_line_cache_ident"] = ident_after_fb
+                continue
+
+            if fb_ok and fb_out is not None:
+                out = fb_out
+                definitive = True
+                verified_ident = ident_after_fb
+                break
+            # Pure infrastructure failure with stable ELF -> fail closed without caching
+            return None
+
+        if definitive and out is not None and verified_ident is not None:
             chain: List[Dict[str, Any]] = []
             for i in range(0, len(out) - 1, 2):
                 fn, loc = out[i].strip(), out[i + 1].strip()
@@ -394,8 +477,20 @@ class DwarfIndex:
 
                 res = {"file": chain[0]["file"], "line": chain[0]["line"], "path": chain[0]["path"],
                        "inlined_chain": chain}
-        if definitive:
-            cache[link_time_pc] = res
+        if definitive and verified_ident is not None:
+            if callable(on_before_cache):
+                on_before_cache()
+            ident_final = _stat_file_identity(path, known_build_id=known_bid)
+            if ident_final != verified_ident:
+                # ELF replaced after resolution but before caching -> discard & never cache stale result
+                with cache_lock:
+                    self.__dict__["_line_cache"] = {}
+                    if ident_final is not None:
+                        self.__dict__["_line_cache_ident"] = ident_final
+                return None
+            with cache_lock:
+                if self.__dict__.get("_line_cache_ident") == ident_final:
+                    self.__dict__.setdefault("_line_cache", {})[link_time_pc] = res
         return res
 
     def resolve_type_by_name(self, type_name: str) -> Optional[DwarfType]:
@@ -817,55 +912,95 @@ _ADDR2LINE_MAX_RESPONSE_BYTES = 65536
 _ADDR2LINE_FP_SLICE_BYTES = 4096
 
 
-def _fast_elf_content_fingerprint(abs_path: str, file_size: int) -> Optional[str]:
-    """Bounded O(1) content fingerprint (<= 8 KiB head + tail SHA-256).
+_ADDR2LINE_MAX_RETRIES = 3
 
-    Detects in-place ELF overwrites even when inode, size, and mtime_ns are preserved/restored,
-    without reading or parsing the full debug binary on every PC lookup.
-    """
+
+def _fast_elf_content_fingerprint_fd(f: Any, file_size: int) -> Optional[str]:
+    """Bounded O(1) content fingerprint (<= 8 KiB head + tail SHA-256) from an already-open fd."""
     try:
         h = hashlib.sha256()
-        with open(abs_path, "rb") as f:
-            head = f.read(_ADDR2LINE_FP_SLICE_BYTES)
-            h.update(head)
-            if file_size > _ADDR2LINE_FP_SLICE_BYTES:
-                tail_off = max(_ADDR2LINE_FP_SLICE_BYTES, file_size - _ADDR2LINE_FP_SLICE_BYTES)
-                f.seek(tail_off)
-                h.update(f.read(_ADDR2LINE_FP_SLICE_BYTES))
+        f.seek(0)
+        head = f.read(_ADDR2LINE_FP_SLICE_BYTES)
+        h.update(head)
+        if file_size > _ADDR2LINE_FP_SLICE_BYTES:
+            tail_off = max(_ADDR2LINE_FP_SLICE_BYTES, file_size - _ADDR2LINE_FP_SLICE_BYTES)
+            f.seek(tail_off)
+            h.update(f.read(_ADDR2LINE_FP_SLICE_BYTES))
         return h.hexdigest()[:32]
     except OSError:
         return None
 
 
-def _stat_file_identity(path: str, known_build_id: Optional[str] = None) -> Optional[Tuple[str, int, int, int, int, int, str, str]]:
-    """Return complete (abs_path, dev, ino, size, mtime_ns, ctime_ns, content_fp, build_id) or None."""
-    abs_p = os.path.abspath(path)
+def _fast_elf_content_fingerprint(abs_path: str, file_size: int) -> Optional[str]:
+    """Bounded O(1) content fingerprint (<= 8 KiB head + tail SHA-256)."""
     try:
-        st = os.stat(abs_p)
+        with open(abs_path, "rb") as f:
+            return _fast_elf_content_fingerprint_fd(f, file_size)
     except OSError:
         return None
-    fsize = int(st.st_size)
-    fp = _fast_elf_content_fingerprint(abs_p, fsize)
-    if fp is None:
-        return None
-    stat_key = (abs_p, int(st.st_dev), int(st.st_ino), fsize, int(st.st_mtime_ns), int(st.st_ctime_ns), fp)
-    # Note: do NOT blindly trust a stale caller-supplied known_build_id if disk content changed;
-    # look up Build ID keyed by the full content-backed stat_key.
-    with _ADDR2LINE_POOL_LOCK:
-        cached = _ADDR2LINE_BUILD_ID_CACHE.get(stat_key)
-    if cached is not None:
-        bid = cached
-    else:
+
+
+def _stat_file_identity(path: str, known_build_id: Optional[str] = None) -> Optional[Tuple[str, int, int, int, int, int, str, str]]:
+    """Return single-generation coherent (abs_path, dev, ino, size, mtime_ns, ctime_ns, content_fp, build_id).
+
+    Uses fstat() on the open file descriptor for stat+fingerprint coherence and verifies path stat
+    matches after any Build ID inspection so stat metadata, content fingerprint, and Build ID can
+    never silently describe different file generations.
+    """
+    abs_p = os.path.abspath(path)
+    for _gen_try in range(3):
+        try:
+            with open(abs_p, "rb") as f:
+                st = os.fstat(f.fileno())
+                fsize = int(st.st_size)
+                fp = _fast_elf_content_fingerprint_fd(f, fsize)
+                if fp is None:
+                    return None
+                st_post_fp = os.fstat(f.fileno())
+                if (
+                    int(st_post_fp.st_size) != fsize
+                    or int(st_post_fp.st_mtime_ns) != int(st.st_mtime_ns)
+                    or int(st_post_fp.st_ctime_ns) != int(st.st_ctime_ns)
+                ):
+                    continue  # modified in-place during read; retry
+                st_path = os.stat(abs_p)
+                if int(st_path.st_dev) != int(st.st_dev) or int(st_path.st_ino) != int(st.st_ino):
+                    continue  # atomically replaced while reading; retry
+        except OSError:
+            return None
+
+        stat_key = (abs_p, int(st.st_dev), int(st.st_ino), fsize, int(st.st_mtime_ns), int(st.st_ctime_ns), fp)
+        with _ADDR2LINE_POOL_LOCK:
+            cached = _ADDR2LINE_BUILD_ID_CACHE.get(stat_key)
+        if cached is not None:
+            return (stat_key[0], stat_key[1], stat_key[2], stat_key[3], stat_key[4], stat_key[5], stat_key[6], cached)
+
         try:
             from .debug_image import inspect_elf
             bid = str(getattr(inspect_elf(abs_p), "build_id", "") or "").strip().lower()
         except Exception:
             bid = str(known_build_id or "").strip().lower()
+
+        # Verify disk stat did not change while inspect_elf() read the Build ID note
+        try:
+            st_after = os.stat(abs_p)
+        except OSError:
+            return None
+        if (
+            int(st_after.st_dev) != stat_key[1]
+            or int(st_after.st_ino) != stat_key[2]
+            or int(st_after.st_size) != stat_key[3]
+            or int(st_after.st_mtime_ns) != stat_key[4]
+            or int(st_after.st_ctime_ns) != stat_key[5]
+        ):
+            continue  # generation changed during Build ID extraction; retry cleanly
+
         with _ADDR2LINE_POOL_LOCK:
             _ADDR2LINE_BUILD_ID_CACHE[stat_key] = bid
             while len(_ADDR2LINE_BUILD_ID_CACHE) > 256:
                 _ADDR2LINE_BUILD_ID_CACHE.popitem(last=False)
-    return (stat_key[0], stat_key[1], stat_key[2], stat_key[3], stat_key[4], stat_key[5], stat_key[6], bid)
+        return (stat_key[0], stat_key[1], stat_key[2], stat_key[3], stat_key[4], stat_key[5], stat_key[6], bid)
+    return None
 
 
 class _PersistentAddr2Line:

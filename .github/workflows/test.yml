@@ -437,14 +437,14 @@ jobs:
           # Informational artifact recording of per-file execution baseline (non-gating artifact recorder).
           # Failures, capability skips, and flaky skips are explicitly tracked in summary.tsv and totals.txt.
           # Strict verification gates precede this step.
-          BASELINE_JOBS=2 BASELINE_RECORD_ONLY=1 scripts/run_test_baseline.sh test-baseline
+          BASELINE_JOBS=2 BASELINE_RECORD_ONLY=1 scripts/run_test_baseline.sh /tmp/test-baseline
 
       - name: Upload test baseline
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-baseline
-          path: test-baseline/
+          path: /tmp/test-baseline/
 
       - name: Run CI Workflow Parity Tests
         run: |

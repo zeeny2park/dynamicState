@@ -886,5 +886,119 @@ class TestDerivedEvidenceReferenceIntegrity(unittest.TestCase):
             finally:
                 mcp_server.runtime.expert_diagnostic_engine = orig_rt
 
+    def test_12_mcp_full_semantic_parity_ranked_hypotheses_rationale_and_rejected_fail_closed(self):
+        """P1: Compare full ranked hypotheses, evidence, verification_results, decision_trace, and rationale pre/post recovery, plus explicit rejected-hypothesis fail-closed."""
+        import tempfile
+        import scripts.mcp_server as mcp_server
+        from extractor.diagnostic_recipes import RecipeEvaluationResult
+        from extractor.expert_diagnostic_engine import ExpertDiagnosticEngine
+        from extractor.target_adapter import LocalTargetAdapter
+
+        large_obs = {
+            "threads": [{"tid": 6000 + i, "stack": [f"sem_f_{i}_{j}" for j in range(6)]} for i in range(40)],
+            "tag": "mcp_full_semantic_parity",
+        }
+        with tempfile.TemporaryDirectory(prefix="ds_mcp_sem_") as td:
+            eng1 = ExpertDiagnosticEngine(corpus_dir=td)
+            ad1 = LocalTargetAdapter()
+            sess1 = eng1.start_investigation(
+                problem_statement="Process deadlocked / hung across worker threads",
+                pid=os.getpid(),
+                adapter=ad1,
+                default_check_budget=False,
+            )
+            orig_collect = sess1.evidence_provider.collect_for_recipe
+            def multi_collect(recipe, *a, **kw):
+                res = orig_collect(recipe, *a, **kw)
+                if getattr(recipe, "recipe_id", "") == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS":
+                    if isinstance(res, tuple) and len(res) >= 1 and isinstance(res[0], dict):
+                        m = dict(res[0]); m.update(large_obs)
+                        return (m,) + res[1:]
+                return res
+            sess1.evidence_provider.collect_for_recipe = multi_collect
+
+            orig_eval = sess1.recipe_registry.evaluate_recipe
+            def multi_eval(recipe, obs, *a, **kw):
+                if getattr(recipe, "recipe_id", "") == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS":
+                    return RecipeEvaluationResult(
+                        recipe_id=recipe.recipe_id,
+                        status="FAIL",
+                        confidence=0.92,
+                        confidence_basis="DEADLOCK_CYCLE_VERIFIED",
+                        supporting_facts=[
+                            "Thread alpha (tid 6001) blocked on mtx_x",
+                            "Thread beta (tid 6002) blocked on mtx_y",
+                        ],
+                        contradicting_facts=[],
+                        details={"finding_category": "DEADLOCK_INDICATORS", "blocked_count": 2},
+                    )
+                return orig_eval(recipe, obs, *a, **kw)
+            sess1.recipe_registry.evaluate_recipe = multi_eval
+            sess1 = eng1.continue_investigation(sess1.investigation_id, adapter=ad1)
+            inv_id = sess1.investigation_id
+
+            active_id = sess1.active_hypotheses[0].hypothesis_id
+            rejected_id = sess1.rejected_hypotheses[0].hypothesis_id if sess1.rejected_hypotheses else None
+            comp_ids = [ch.hypothesis_id for ch in sess1.competing_hypotheses[:2]]
+            primary_id = next(
+                r.evidence_id for r in sess1.ledger._records
+                if r.source == "RECIPE_POTENTIAL_DEADLOCK_PATTERNS" and not r.parent_evidence_ids
+            )
+
+            orig_rt = mcp_server.runtime.expert_diagnostic_engine
+            try:
+                mcp_server.runtime.expert_diagnostic_engine = eng1
+                pre_cmp_comp = json.loads(mcp_server.runtime_compare_hypotheses(inv_id, comp_ids))
+                pre_cmp_act = json.loads(mcp_server.runtime_compare_hypotheses(inv_id, [active_id] + ([rejected_id] if rejected_id else [])))
+                pre_comp_ev = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, comp_ids[0]))
+                pre_rej_ev = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, rejected_id)) if rejected_id else None
+
+                self.assertTrue(pre_cmp_comp["success"])
+                self.assertTrue(pre_cmp_act["success"])
+                self.assertTrue(pre_comp_ev["success"])
+                if pre_rej_ev is not None:
+                    self.assertTrue(pre_rej_ev["success"], "Rejected hypothesis MCP call must succeed while ledger is valid")
+
+                del sess1, eng1
+                eng2 = ExpertDiagnosticEngine(corpus_dir=td)
+                rec = eng2.recover_session(inv_id)
+                self.assertIsNotNone(rec)
+                mcp_server.runtime.expert_diagnostic_engine = eng2
+
+                post_cmp_comp = json.loads(mcp_server.runtime_compare_hypotheses(inv_id, comp_ids))
+                post_cmp_act = json.loads(mcp_server.runtime_compare_hypotheses(inv_id, [active_id] + ([rejected_id] if rejected_id else [])))
+                post_comp_ev = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, comp_ids[0]))
+                post_rej_ev = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, rejected_id)) if rejected_id else None
+
+                # Full semantic parity beyond compared_count: ranked hypotheses, rationale, evidence, verification_results, decision_trace
+                self.assertEqual(pre_cmp_comp.get("leading_hypothesis_id"), post_cmp_comp.get("leading_hypothesis_id"))
+                self.assertEqual(pre_cmp_comp.get("discrimination_rationale"), post_cmp_comp.get("discrimination_rationale"))
+                self.assertEqual(pre_cmp_comp.get("hypotheses"), post_cmp_comp.get("hypotheses"))
+                self.assertEqual(pre_cmp_act.get("hypotheses"), post_cmp_act.get("hypotheses"))
+                self.assertEqual(pre_comp_ev.get("decision_trace"), post_comp_ev.get("decision_trace"))
+                self.assertEqual(pre_comp_ev.get("supporting_evidence"), post_comp_ev.get("supporting_evidence"))
+                self.assertEqual(pre_comp_ev.get("contradicting_evidence"), post_comp_ev.get("contradicting_evidence"))
+                if pre_rej_ev is not None and post_rej_ev is not None:
+                    self.assertTrue(post_rej_ev["success"])
+                    self.assertEqual(pre_rej_ev.get("status"), post_rej_ev.get("status"))
+                    self.assertEqual(pre_rej_ev.get("supporting_evidence_ids"), post_rej_ev.get("supporting_evidence_ids"))
+                    self.assertEqual(pre_rej_ev.get("contradicting_evidence_ids"), post_rej_ev.get("contradicting_evidence_ids"))
+                    self.assertEqual(pre_rej_ev.get("verification_results"), post_rej_ev.get("verification_results"))
+
+                for payload in (post_cmp_comp, post_cmp_act, post_comp_ev, post_rej_ev):
+                    if payload is not None:
+                        self.assertNotIn("_ref_evidence_id", json.dumps(payload))
+
+                # Mutate primary parent evidence to REJECTED -> rejected-hypothesis MCP call and all other consumers MUST fail closed!
+                prim = next(r for r in rec.ledger._records if r.evidence_id == primary_id)
+                prim.admission_state = EvidenceAdmissionState.REJECTED
+                if rejected_id:
+                    fail_rej = json.loads(mcp_server.runtime_get_hypothesis_evidence(inv_id, rejected_id))
+                    self.assertFalse(fail_rej["success"], "Rejected hypothesis MCP call must fail closed when parent is REJECTED")
+                fail_cmp = json.loads(mcp_server.runtime_compare_hypotheses(inv_id, comp_ids))
+                self.assertFalse(fail_cmp["success"])
+            finally:
+                mcp_server.runtime.expert_diagnostic_engine = orig_rt
+
 if __name__ == "__main__":
     unittest.main()

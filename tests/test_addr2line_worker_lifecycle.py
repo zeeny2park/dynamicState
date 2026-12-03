@@ -344,5 +344,214 @@ class TestPersistentAddr2LineLifecycle(unittest.TestCase):
             self.assertIsNotNone(r2)
             self.assertIn("t8_v2.c", r2["file"])
 
+    def test_09_replacement_before_and_during_oneshot_fallback_retries_without_stale_result(self):
+        """P0 fallback TOCTOU: replacement before fallback and during one-shot fallback must discard stale v1 and resolve v2."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_t9_") as td:
+            v1 = _compile_c(td, "t9_v1", "int fn_t9_v1(void){return 1;}\nint main(void){return fn_t9_v1();}\n")
+            v2 = _compile_c(td, "t9_v2", "int pad_t9(int k){return k+4;}\nint fn_t9_v2(void){return pad_t9(2);}\nint main(void){return fn_t9_v2();}\n")
+            target = os.path.join(td, "app_t9")
+            shutil.copy2(v1, target)
+            pc_v2 = _symbol_pc(v2, "fn_t9_v2")
+
+            # (a) Replace ELF right BEFORE one-shot fallback runs
+            idx = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            fired_before = {"n": 0}
+            def _hook_before_fb():
+                if fired_before["n"] == 0:
+                    fired_before["n"] += 1
+                    tmp = os.path.join(td, "app_t9.new")
+                    shutil.copy2(v2, tmp)
+                    os.replace(tmp, target)
+            idx._on_before_fallback = _hook_before_fb
+
+            # Force attempt 1 persistent worker to return None (non-retired) so it enters fallback path
+            orig_query = _PersistentAddr2Line.query
+            calls = {"n": 0}
+            def _fail_once(self_w, pc, timeout_s=15.0):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return None
+                return orig_query(self_w, pc, timeout_s=timeout_s)
+
+            with mock.patch.object(_PersistentAddr2Line, "query", _fail_once):
+                res = idx.resolve_source_line(pc_v2)
+            self.assertEqual(fired_before["n"], 1)
+            self.assertIsNotNone(res)
+            self.assertIn("t9_v2.c", res["file"])
+
+            # (b) Replace ELF DURING one-shot fallback execution
+            shutil.copy2(v1, target)
+            idx2 = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            fired_during = {"n": 0}
+            def _hook_during_fb():
+                if fired_during["n"] == 0:
+                    fired_during["n"] += 1
+                    tmp = os.path.join(td, "app_t9.dur")
+                    shutil.copy2(v2, tmp)
+                    os.replace(tmp, target)
+            idx2._on_during_fallback = _hook_during_fb
+
+            calls2 = {"n": 0}
+            def _fail_once_2(self_w, pc, timeout_s=15.0):
+                calls2["n"] += 1
+                if calls2["n"] == 1:
+                    return None
+                return orig_query(self_w, pc, timeout_s=timeout_s)
+
+            with mock.patch.object(_PersistentAddr2Line, "query", _fail_once_2):
+                res2 = idx2.resolve_source_line(pc_v2)
+            self.assertEqual(fired_during["n"], 1)
+            self.assertIsNotNone(res2)
+            self.assertIn("t9_v2.c", res2["file"])
+
+    def test_10_replacement_after_fallback_before_caching_discards_and_never_caches_stale(self):
+        """P0: ELF replaced after resolution completes but before cache store must return None and leave cache clean."""
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_t10_") as td:
+            v1 = _compile_c(td, "t10_v1", "int fn_t10_v1(void){return 1;}\nint main(void){return fn_t10_v1();}\n")
+            v2 = _compile_c(td, "t10_v2", "int pad_t10(int k){return k+8;}\nint fn_t10_v2(void){return pad_t10(2);}\nint main(void){return fn_t10_v2();}\n")
+            target = os.path.join(td, "app_t10")
+            shutil.copy2(v1, target)
+            pc_v1 = _symbol_pc(target, "fn_t10_v1")
+
+            idx = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            def _replace_before_cache():
+                tmp = os.path.join(td, "app_t10.new")
+                shutil.copy2(v2, tmp)
+                os.replace(tmp, target)
+            idx._on_before_cache = _replace_before_cache
+
+            res = idx.resolve_source_line(pc_v1)
+            self.assertIsNone(res, "Stale result must be discarded when ELF changes right before caching")
+            self.assertNotIn(pc_v1, idx.__dict__.get("_line_cache", {}))
+
+    def test_11_retry_exhaustion_and_infra_errors_never_negatively_cache(self):
+        """P0: Retry exhaustion, timeout, missing addr2line, non-zero exit, and malformed output must NOT negatively cache; genuine ?? IS cached."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_t11_") as td:
+            v1 = _compile_c(td, "t11_v1", "int fn_t11_v1(void){return 1;}\nint main(void){return fn_t11_v1();}\n")
+            v2 = _compile_c(td, "t11_v2", "int pad_t11(int k){return k+1;}\nint fn_t11_v2(void){return pad_t11(2);}\nint main(void){return fn_t11_v2();}\n")
+            target = os.path.join(td, "app_t11")
+            shutil.copy2(v1, target)
+            pc = _symbol_pc(target, "fn_t11_v1")
+
+            # (a) Retry exhaustion when ELF changes on every attempt
+            idx = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            idx._addr2line_max_retries = 2
+            flip = {"n": 0}
+            def _always_replace():
+                flip["n"] += 1
+                src_bin = v2 if (flip["n"] % 2 == 1) else v1
+                tmp = os.path.join(td, f"app_t11.{flip['n']}")
+                shutil.copy2(src_bin, tmp)
+                os.replace(tmp, target)
+            idx._on_before_fallback = _always_replace
+            with mock.patch.object(_PersistentAddr2Line, "query", return_value=None):
+                self.assertIsNone(idx.resolve_source_line(pc))
+            self.assertEqual(flip["n"], 2)
+            self.assertNotIn(pc, idx.__dict__.get("_line_cache", {}))
+
+            # (b) Infrastructure errors in fallback must NEVER become definitive negative cache entries
+            shutil.copy2(v1, target)
+            for err_name, side_eff in (
+                ("timeout", subprocess.TimeoutExpired(cmd="addr2line", timeout=15)),
+                ("missing_bin", FileNotFoundError("addr2line not found")),
+                ("nonzero_rc", subprocess.CompletedProcess(args=["addr2line"], returncode=1, stdout="", stderr="err")),
+                ("malformed_odd", subprocess.CompletedProcess(args=["addr2line"], returncode=0, stdout="only_one_line\n", stderr="")),
+            ):
+                with self.subTest(infra_error=err_name):
+                    idx_err = DwarfIndex(
+                        artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                        elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+                    )
+                    with mock.patch.object(_PersistentAddr2Line, "query", return_value=None),                          mock.patch("extractor.dwarf_indexer.subprocess.run", side_effect=side_eff if isinstance(side_eff, Exception) else None, return_value=None if isinstance(side_eff, Exception) else side_eff):
+                        self.assertIsNone(idx_err.resolve_source_line(pc))
+                    self.assertNotIn(pc, idx_err.__dict__.get("_line_cache", {}), f"{err_name} must not negatively cache")
+
+            # (c) Genuine no-line result (unmapped PC -> ?? / ??:0) IS definitively cached as None
+            idx_unk = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            self.assertIsNone(idx_unk.resolve_source_line(0xdeadbeef))
+            self.assertIn(0xdeadbeef, idx_unk.__dict__.get("_line_cache", {}))
+
+    def test_12_concurrent_replacement_cache_access_and_persistent_vs_oneshot_parity(self):
+        """P0: Concurrent replacement + cache access stays safe; persistent and one-shot return identical results on stable ELF."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_t12_") as td:
+            v1 = _compile_c(td, "t12_v1", "int fn_t12(int x){return x+3;}\nint main(void){return fn_t12(1);}\n")
+            v2 = _compile_c(td, "t12_v2", "int pad_t12(int a){return a+5;}\nint fn_t12(int x){return pad_t12(x);}\nint main(void){return fn_t12(2);}\n")
+            target = os.path.join(td, "app_t12")
+            shutil.copy2(v1, target)
+            pc1 = _symbol_pc(target, "fn_t12")
+
+            # 1. Persistent vs one-shot exact parity on stable ELF
+            idx_p = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            idx_o = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            res_persistent = idx_p.resolve_source_line(pc1)
+            with mock.patch.object(_PersistentAddr2Line, "query", return_value=None):
+                res_oneshot = idx_o.resolve_source_line(pc1)
+            self.assertIsNotNone(res_persistent)
+            self.assertEqual(res_persistent, res_oneshot)
+
+            # 2. Concurrent readers + atomic ELF replacer
+            idx_conc = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            stop_ev = threading.Event()
+            errs = []
+
+            def _reader():
+                while not stop_ev.is_set():
+                    try:
+                        idx_conc.resolve_source_line(pc1)
+                    except Exception as e:
+                        errs.append(repr(e))
+
+            threads = [threading.Thread(target=_reader) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for i in range(4):
+                tmp = os.path.join(td, f"app_t12.swap{i}")
+                shutil.copy2(v2 if (i % 2 == 0) else v1, tmp)
+                os.replace(tmp, target)
+                time.sleep(0.02)
+            # Final stable state: v2
+            tmp_final = os.path.join(td, "app_t12.final")
+            shutil.copy2(v2, tmp_final)
+            os.replace(tmp_final, target)
+            stop_ev.set()
+            for t in threads:
+                t.join(timeout=5.0)
+
+            self.assertEqual(errs, [])
+            pc2 = _symbol_pc(target, "fn_t12")
+            final_res = idx_conc.resolve_source_line(pc2)
+            self.assertIsNotNone(final_res)
+            self.assertIn("t12_v2.c", final_res["file"])
+
 if __name__ == "__main__":
     unittest.main()
