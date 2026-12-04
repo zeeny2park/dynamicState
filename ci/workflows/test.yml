@@ -461,15 +461,25 @@ jobs:
 
 
 
-      - name: Run Diagnosis Accuracy Benchmark (IMP-013, reports score, never fails on a low score)
+      - name: Run Diagnosis Accuracy Benchmark (IMP-013, authoritative clean-tree gate; low accuracy exits 0)
         if: always()
+        shell: bash
         run: |
+          set -o pipefail
           make -C target/collector clean >/dev/null 2>&1 || true
           rm -rf diagnosis-accuracy /tmp/diagnosis-accuracy
           mkdir -p /tmp/diagnosis-accuracy
-          git status --short || true
-          python3 benchmarks/diagnosis_accuracy/run_benchmark.py --output /tmp/diagnosis-accuracy/results.json
-          git status --short || true
+          git status --porcelain > /tmp/diagnosis-accuracy/git_status_before.txt
+          set +e
+          python3 benchmarks/diagnosis_accuracy/run_benchmark.py --require-clean --output /tmp/diagnosis-accuracy/results.json 2>&1 | tee /tmp/diagnosis-accuracy/benchmark.log
+          BENCH_RC=${PIPESTATUS[0]}
+          set -e
+          git status --porcelain > /tmp/diagnosis-accuracy/git_status_after.txt
+          if [ -s /tmp/diagnosis-accuracy/git_status_before.txt ] || [ -s /tmp/diagnosis-accuracy/git_status_after.txt ] || ! diff -u /tmp/diagnosis-accuracy/git_status_before.txt /tmp/diagnosis-accuracy/git_status_after.txt; then
+            echo "::error::Authoritative cleanliness gate failed: repository working tree was dirty before or modified during benchmark"
+            exit 2
+          fi
+          exit "${BENCH_RC}"
 
       - name: Upload diagnosis accuracy results
         if: always()

@@ -602,5 +602,78 @@ class TestPersistentAddr2LineLifecycle(unittest.TestCase):
             with di._ADDR2LINE_POOL_LOCK:
                 self.assertNotIn(ident[:7], di._ADDR2LINE_BUILD_ID_CACHE)
 
+
+    def test_14_cache_hit_before_during_after_replacement_and_infra_uncertainty(self):
+        """P1: Deterministic tests for ELF replacement before, during, and immediately after
+        cache-hit validation, plus confirming inspect_elf() failure is non-cached uncertainty."""
+        from unittest import mock
+        from extractor import dwarf_indexer as di
+
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_t14_") as td:
+            v1 = _compile_c(td, "t14_v1", "int fn_t14(int x){return x+1;}\nint main(void){return fn_t14(1);}\n")
+            v2 = _compile_c(td, "t14_v2", "int pad_t14(int a){return a+2;}\nint fn_t14(int x){return pad_t14(x);}\nint main(void){return fn_t14(2);}\n")
+            v3 = _compile_c(td, "t14_v3", "int p1(int a){return a+1;}\nint p2(int b){return p1(b);}\nint fn_t14(int x){return p2(x);}\nint main(void){return fn_t14(3);}\n")
+            target = os.path.join(td, "app_t14")
+            shutil.copy2(v1, target)
+            pc_v1 = _symbol_pc(target, "fn_t14")
+
+            idx = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            r1 = idx.resolve_source_line(pc_v1)
+            self.assertIsNotNone(r1)
+            self.assertIn("t14_v1.c", r1["file"])
+
+            # 1. Replacement BEFORE cache-hit lookup -> must invalidate cache and never return v1
+            tmp = os.path.join(td, "app_t14.swap1")
+            shutil.copy2(v2, tmp)
+            os.replace(tmp, target)
+            pc_v2 = _symbol_pc(target, "fn_t14")
+            r2 = idx.resolve_source_line(pc_v2)
+            self.assertIsNotNone(r2)
+            self.assertIn("t14_v2.c", r2["file"])
+
+            # 2. Replacement DURING cache-hit validation -> post-hit revalidation discards & retries
+            swapped = {"done": False}
+            def _swap_during():
+                if not swapped["done"]:
+                    swapped["done"] = True
+                    tmp2 = os.path.join(td, "app_t14.swap2")
+                    shutil.copy2(v3, tmp2)
+                    os.replace(tmp2, target)
+
+            idx.__dict__["_on_cache_hit"] = _swap_during
+            r_during = idx.resolve_source_line(pc_v2)
+            self.assertTrue(swapped["done"])
+            if r_during is not None:
+                self.assertNotIn("t14_v2.c", r_during.get("file", ""))
+            idx.__dict__.pop("_on_cache_hit", None)
+
+            # 3. Replacement IMMEDIATELY AFTER cache-hit validation returns -> next call must detect v1 again
+            pc_v3 = _symbol_pc(target, "fn_t14")
+            r3 = idx.resolve_source_line(pc_v3)
+            self.assertIsNotNone(r3)
+            self.assertIn("t14_v3.c", r3["file"])
+            # Swap immediately after r3 returned
+            tmp3 = os.path.join(td, "app_t14.swap3")
+            shutil.copy2(v1, tmp3)
+            os.replace(tmp3, target)
+            r_after = idx.resolve_source_line(pc_v1)
+            self.assertIsNotNone(r_after)
+            self.assertIn("t14_v1.c", r_after["file"])
+
+            # 4. Transient inspect_elf() failure -> infrastructure uncertainty, NOT cached negative entry;
+            # subsequent call with working inspect_elf() immediately recovers real Build ID.
+            with di._ADDR2LINE_POOL_LOCK:
+                di._ADDR2LINE_BUILD_ID_CACHE.clear()
+            with mock.patch("extractor.debug_image.inspect_elf", side_effect=OSError("transient IO")):
+                ident_fail = di._stat_file_identity(target, known_build_id="stale_caller_bid")
+            self.assertIsNotNone(ident_fail)
+            self.assertEqual(ident_fail[7], "")
+            ident_ok = di._stat_file_identity(target, known_build_id="stale_caller_bid")
+            self.assertIsNotNone(ident_ok)
+            self.assertTrue(bool(ident_ok[7]) and ident_ok[7] != "stale_caller_bid")
+
 if __name__ == "__main__":
     unittest.main()

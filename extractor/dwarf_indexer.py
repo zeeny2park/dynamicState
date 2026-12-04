@@ -298,6 +298,23 @@ class DwarfIndex:
         return None
 
     def resolve_source_line(self, link_time_pc: int) -> Optional[Dict[str, Any]]:
+        """Resolve a link-time PC to ``{"file": ..., "line": ..., "function": ...}``.
+
+        Identity & Cache Contract (P1):
+        - Closed races: atomic/in-place ELF replacement before lookup, during persistent worker query,
+          during one-shot addr2line fallback, before inserting into ``_line_cache``, and during cache-hit
+          validation (re-validated via ``_stat_file_identity()`` after every cache hit; mismatches flush
+          ``_line_cache`` and retry up to ``_ADDR2LINE_MAX_RETRIES``).
+        - Failed ``inspect_elf()`` Build ID extraction is treated as infrastructure uncertainty (returns
+          ``bid=""`` without adopting a caller's potentially stale ``known_build_id`` and without writing a
+          negative entry to ``_ADDR2LINE_BUILD_ID_CACHE``).
+        - Residual window: because ``addr2line`` opens the ELF by filesystem path and callers receive a
+          returned dict after post-validation completes, a narrow path-based TOCTOU window remains between
+          post-hit ``_stat_file_identity()`` returning and the caller consuming the result (or if an ELF is
+          swapped and swapped back to an identical stat/fingerprint/Build-ID tuple). Eliminating that
+          residual window entirely would require FD-pinned resolution (passing ``/proc/self/fd/<fd>`` to
+          ``addr2line`` and retaining the pinned FD across cache lifetime).
+        """
         """Exact source position of a link-time code address from the DWARF line table (.debug_line).
 
         Pass ``return_address - 1`` for caller frames (the call site) and the pc itself for a leaf.

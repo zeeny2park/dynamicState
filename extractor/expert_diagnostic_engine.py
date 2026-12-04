@@ -1176,7 +1176,11 @@ class EvidenceToSourceCorrelator:
             "demangled_symbol": demangled_func or raw_symbol,
             "observed_type": observed_type,
             "inferred_type": inferred_type,
-            "value": raw_val,
+            "value": (
+                {"_omitted_large_value": True, "type": type(raw_val).__name__, "length": len(raw_val)}
+                if isinstance(raw_val, (dict, list)) and len(raw_val) > 8
+                else raw_val
+            ),
             "source_file": source_file,
             "source_line": source_line,
             "source_context": source_context,

@@ -1197,16 +1197,15 @@ class HeapWalker:
                             break
                 else:
                     hbase = top & ~(layout.heap_max_size - 1)
-                    if hbase < a < hbase + 4096:
-                        # Non-main arena's first heap begins with heap_info + malloc_state, then chunks
-                        first_ch = (a + layout.ms_size + 15) & ~15
-                    else:
-                        first_ch = hbase + (layout.heap_info_size or 48)
-                    for m in self._maps:
-                        ms, me = _map_bounds(m)
-                        if ms <= top < me and "w" in (m.get("permissions") or ""):
-                            seg_bounds = (max(ms, first_ch), me)
-                            break
+                    first_ch, hi_err = self._non_main_heap_first_chunk(hbase, a, layout)
+                    if hi_err is not None:
+                        res.warnings.append(hi_err)
+                    elif first_ch is not None:
+                        for m in self._maps:
+                            ms, me = _map_bounds(m)
+                            if ms <= top < me and "w" in (m.get("permissions") or ""):
+                                seg_bounds = (max(ms, first_ch), me)
+                                break
 
                 if seg_bounds is not None:
                     seg_start, seg_end = seg_bounds
@@ -1356,6 +1355,54 @@ class HeapWalker:
         return self._finish(res, t0)
 
 
+    def _non_main_heap_first_chunk(
+        self,
+        hbase: int,
+        arena: int,
+        layout: GlibcMallocLayout,
+        verify_header: bool = True,
+    ) -> Tuple[Optional[int], Optional[str]]:
+        """Compute the first chunk offset in a glibc non-main arena heap using the glibc arena.c layout invariant.
+
+        Documented glibc invariant (malloc/arena.c: _int_new_arena / new_heap):
+        - Every non-main heap is aligned to ``layout.heap_max_size`` (64 MiB on x86_64) and begins with
+          ``struct heap_info { mstate ar_ptr; struct _heap_info *prev; size_t size; size_t mprotect_size; ... }``.
+        - The arena's **first heap** uniquely hosts ``struct malloc_state`` immediately after ``struct heap_info``:
+          ``heap_info.ar_ptr == arena``, ``heap_info.prev == 0``, and ``arena`` lies inside
+          ``[hbase + sizeof(heap_info), hbase + layout.heap_max_size)`` (specifically ``arena - hbase`` is the
+          aligned ``sizeof(heap_info)``, 32 or 48 bytes on x86_64 glibc). Its first chunk starts at
+          ``(arena + layout.ms_size + 15) & ~15``.
+        - **Subsequent heaps** belonging to the same arena have ``heap_info.ar_ptr == arena``, ``heap_info.prev != 0``,
+          and ``arena`` lies outside ``[hbase, hbase + layout.heap_max_size)``. Their first chunk starts at
+          ``(hbase + sizeof(heap_info) + 15) & ~15``.
+        """
+        prev_ptr = None
+        if verify_header:
+            hb = self.reader.read(hbase, 32)
+            if hb is None or len(hb) < 32:
+                return None, f"heap_info at 0x{hbase:x} unreadable in Tier-2 sampler"
+            ar_ptr, prev_ptr, hsize = struct.unpack_from("<QQQ", hb, 0)
+            if ar_ptr != arena or hsize == 0 or hsize > layout.heap_max_size:
+                return None, (
+                    f"heap_info at 0x{hbase:x} does not belong to arena 0x{arena:x} "
+                    f"(ar_ptr=0x{ar_ptr:x}, size={hsize})"
+                )
+
+        # Invariant check: first heap contains malloc_state right after heap_info (and prev == 0 when header read)
+        in_this_heap = hbase < arena < (hbase + layout.heap_max_size)
+        if in_this_heap:
+            hi_delta = arena - hbase
+            if prev_ptr is not None and prev_ptr != 0:
+                return None, f"inconsistent first heap 0x{hbase:x}: contains malloc_state 0x{arena:x} but prev=0x{prev_ptr:x}"
+            if hi_delta in (32, 48):
+                layout.heap_info_size = hi_delta
+            elif hi_delta > 256:
+                return None, f"unexpected malloc_state offset 0x{hi_delta:x} in heap 0x{hbase:x}"
+            return (arena + layout.ms_size + 15) & ~15, None
+
+        hi_sz = layout.heap_info_size or 48
+        return (hbase + hi_sz + 15) & ~15, None
+
     def _walk_arena(self, ai: int, a: int, layout: GlibcMallocLayout, is_main: bool) -> None:
         res = self.result
         ms = layout.ms
@@ -1413,15 +1460,10 @@ class HeapWalker:
             heaps.append((h, hsize))
             h = prev & hmask if prev else 0
         for h, hsize in reversed(heaps):
-            if h < a < h + 4096:
-                # the arena's first heap: heap_info, malloc_state, then chunks
-                if layout.heap_info_size is None or h + layout.heap_info_size != a:
-                    hi = a - h
-                    if hi in (32, 48):
-                        layout.heap_info_size = hi
-                first = (a + layout.ms_size + 15) & ~15
-            else:
-                first = h + (layout.heap_info_size or 48)
+            first, hi_err = self._non_main_heap_first_chunk(h, a, layout, verify_header=False)
+            if hi_err is not None or first is None:
+                res.inconsistencies.append({"arena": ai, "reason": hi_err or f"cannot compute first chunk for heap 0x{h:x}"})
+                continue
             self._walk_segment(ai, a, layout, first, h + hsize, top, h, is_main=False, info=info)
 
     def _walk_segment(self, ai: int, arena: int, layout: GlibcMallocLayout, first: int, end: int, top: int,

@@ -42,6 +42,20 @@ EPISTEMIC_PROBABLE_CAUSE = "probable_cause"
 EPISTEMIC_CONFIRMED_ROOT_CAUSE = "confirmed_root_cause"
 
 
+
+def _fast_asdict(obj: Any) -> Any:
+    """Convert dataclasses to dicts without dataclasses.asdict()'s deep-copy overhead on large JSON-ready payloads."""
+    if hasattr(obj, "__dataclass_fields__"):
+        return {k: _fast_asdict(getattr(obj, k)) for k in obj.__dataclass_fields__}
+    if isinstance(obj, list):
+        return [_fast_asdict(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(_fast_asdict(x) for x in obj)
+    if isinstance(obj, dict):
+        # Fast path: skip recursive traversal for plain JSON dicts that contain no dataclasses
+        return obj
+    return obj
+
 def _filter_dataclass_fields(cls: Any, data: Dict[str, Any]) -> Dict[str, Any]:
     valid = {f.name for f in fields(cls)}
     return {k: v for k, v in data.items() if k in valid}
@@ -67,7 +81,7 @@ class FindingRecord:
     epistemic_level: str = EPISTEMIC_OBSERVATION
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _fast_asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "FindingRecord":
@@ -94,7 +108,7 @@ class ExecutiveSummarySection:
     problem_statement: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _fast_asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ExecutiveSummarySection":
@@ -122,7 +136,7 @@ class TargetContextSection:
     environmental_limitations: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _fast_asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TargetContextSection":
@@ -142,7 +156,7 @@ class DiagnosticStrategySection:
     information_gain_prioritization: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _fast_asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DiagnosticStrategySection":
@@ -166,7 +180,7 @@ class DetailedInspectionResultsSection:
     checks: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _fast_asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DetailedInspectionResultsSection":
@@ -214,7 +228,7 @@ class CompetingHypothesesSection:
     rejected_evidence: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _fast_asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CompetingHypothesesSection":
@@ -240,7 +254,7 @@ class EvidenceIndexEntry:
     authority_status: str = "VERIFIED"
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _fast_asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "EvidenceIndexEntry":
@@ -294,7 +308,7 @@ class LimitationsSection:
     mismatched_identity_records: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _fast_asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "LimitationsSection":
@@ -315,7 +329,7 @@ class FinalConclusionsSection:
     decision_trace: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _fast_asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "FinalConclusionsSection":
