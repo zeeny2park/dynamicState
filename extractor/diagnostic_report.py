@@ -43,18 +43,47 @@ EPISTEMIC_CONFIRMED_ROOT_CAUSE = "confirmed_root_cause"
 
 
 
+_IMMUTABLE_LEAF_TYPES = (str, int, float, bool, type(None))
+
+
 def _fast_asdict(obj: Any) -> Any:
-    """Convert dataclasses to dicts without dataclasses.asdict()'s deep-copy overhead on large JSON-ready payloads."""
-    if hasattr(obj, "__dataclass_fields__"):
-        return {k: _fast_asdict(getattr(obj, k)) for k in obj.__dataclass_fields__}
-    if isinstance(obj, list):
-        return [_fast_asdict(x) for x in obj]
-    if isinstance(obj, tuple):
-        return tuple(_fast_asdict(x) for x in obj)
-    if isinstance(obj, dict):
-        # Fast path: skip recursive traversal for plain JSON dicts that contain no dataclasses
+    """Convert dataclasses and nested containers identically to dataclasses.asdict(), without
+    copy.deepcopy() dispatch overhead on immutable primitive leaves (str/int/float/bool/None).
+
+    Guarantees:
+    - Recursively converts dataclasses nested inside dicts, lists, and tuples (including namedtuples).
+    - Allocates fresh dicts/lists/tuples so mutating returned values never aliases source objects.
+    - Falls back to copy.deepcopy() for any other mutable/custom object types.
+    """
+    t = type(obj)
+    if t in _IMMUTABLE_LEAF_TYPES:
         return obj
-    return obj
+    if t is dict:
+        return {
+            (k if type(k) in _IMMUTABLE_LEAF_TYPES else _fast_asdict(k)): (
+                v if type(v) in _IMMUTABLE_LEAF_TYPES else _fast_asdict(v)
+            )
+            for k, v in obj.items()
+        }
+    if t is list:
+        return [x if type(x) in _IMMUTABLE_LEAF_TYPES else _fast_asdict(x) for x in obj]
+    if hasattr(obj, "__dataclass_fields__") and not isinstance(obj, type):
+        return {
+            k: (v if type(v) in _IMMUTABLE_LEAF_TYPES else _fast_asdict(v))
+            for k in obj.__dataclass_fields__
+            for v in (getattr(obj, k),)
+        }
+    if isinstance(obj, tuple):
+        items = [_fast_asdict(x) for x in obj]
+        if hasattr(obj, "_fields"):  # namedtuple
+            return t(*items)
+        return t(items)
+    if isinstance(obj, dict):
+        return t((_fast_asdict(k), _fast_asdict(v)) for k, v in obj.items())
+    if isinstance(obj, list):
+        return t(_fast_asdict(x) for x in obj)
+    import copy
+    return copy.deepcopy(obj)
 
 def _filter_dataclass_fields(cls: Any, data: Dict[str, Any]) -> Dict[str, Any]:
     valid = {f.name for f in fields(cls)}

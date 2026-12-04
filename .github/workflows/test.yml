@@ -105,7 +105,7 @@ jobs:
 
       - name: Run Phase 20 Benchmark Demonstration Script
         run: |
-          python3 benchmarks/investigation_quality/run_benchmark.py --smoke
+          python3 benchmarks/investigation_quality/run_benchmark.py --smoke --output /tmp/investigation-quality-smoke
 
       - name: Run Phase 21 Watch Session and Temporal Memory Explorer Foundation Tests
         run: |
@@ -302,6 +302,15 @@ jobs:
       - name: Run Persistent addr2line Worker Lifecycle and Concurrency Tests
         run: |
           python3 scripts/run_unittest.py -v tests/test_addr2line_worker_lifecycle.py
+
+      - name: Run HeapWalker Multi-Arena and Multi-Heap Regression Tests
+        run: |
+          python3 scripts/run_unittest.py -v tests/test_heap_walker_arena_regression.py
+
+      - name: Run Report Serialization Safety and CI Clean-Tree Gate Tests
+        run: |
+          python3 scripts/run_unittest.py -v tests/test_diagnostic_report_serialization_safety.py
+          python3 scripts/run_unittest.py -v tests/test_ci_benchmark_clean_tree.py
 
       - name: Run Un-mocked Real C++ Recipe Evaluation Correctness Tests
         run: |

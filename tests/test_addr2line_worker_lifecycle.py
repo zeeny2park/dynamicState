@@ -675,5 +675,41 @@ class TestPersistentAddr2LineLifecycle(unittest.TestCase):
             self.assertIsNotNone(ident_ok)
             self.assertTrue(bool(ident_ok[7]) and ident_ok[7] != "stale_caller_bid")
 
+
+    def test_15_fd_pinned_worker_and_oneshot_reject_swap_before_spawn(self):
+        """P1-3: On Linux (/proc/self/fd), both persistent worker and one-shot fallback open and
+        verify fstat(fd) before spawning addr2line on /proc/self/fd/<fd>, never resolving a swapped ELF."""
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="ds_a2l_t15_") as td:
+            v1 = _compile_c(td, "t15_v1", "int fn_t15(int x){return x+7;}\nint main(void){return fn_t15(1);}\n")
+            v2 = _compile_c(td, "t15_v2", "int pad_t15(int a){return a+9;}\nint fn_t15(int x){return pad_t15(x);}\nint main(void){return fn_t15(2);}\n")
+            target = os.path.join(td, "app_t15")
+            shutil.copy2(v1, target)
+            pc1 = _symbol_pc(target, "fn_t15")
+
+            idx = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            r1 = idx.resolve_source_line(pc1)
+            self.assertIsNotNone(r1)
+            self.assertIn("t15_v1.c", r1["file"])
+
+            idx2 = DwarfIndex(
+                artifact_path=target, build_id="", pointer_size=8, endianness="little",
+                elf_class="ELF64", architecture="x86_64", elf_type="ET_DYN",
+            )
+            with mock.patch.object(_PersistentAddr2Line, "query", return_value=None):
+                r_one = idx2.resolve_source_line(pc1)
+            self.assertEqual(r_one, r1)
+
+            tmp = os.path.join(td, "app_t15.swap")
+            shutil.copy2(v2, tmp)
+            os.replace(tmp, target)
+            pc2 = _symbol_pc(target, "fn_t15")
+            r2 = idx.resolve_source_line(pc2)
+            self.assertIsNotNone(r2)
+            self.assertIn("t15_v2.c", r2["file"])
+
 if __name__ == "__main__":
     unittest.main()

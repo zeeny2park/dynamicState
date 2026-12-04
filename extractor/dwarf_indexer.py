@@ -308,12 +308,13 @@ class DwarfIndex:
         - Failed ``inspect_elf()`` Build ID extraction is treated as infrastructure uncertainty (returns
           ``bid=""`` without adopting a caller's potentially stale ``known_build_id`` and without writing a
           negative entry to ``_ADDR2LINE_BUILD_ID_CACHE``).
-        - Residual window: because ``addr2line`` opens the ELF by filesystem path and callers receive a
-          returned dict after post-validation completes, a narrow path-based TOCTOU window remains between
-          post-hit ``_stat_file_identity()`` returning and the caller consuming the result (or if an ELF is
-          swapped and swapped back to an identical stat/fingerprint/Build-ID tuple). Eliminating that
-          residual window entirely would require FD-pinned resolution (passing ``/proc/self/fd/<fd>`` to
-          ``addr2line`` and retaining the pinned FD across cache lifetime).
+        - FD-pinned spawn (Linux): both persistent ``_PersistentAddr2Line._start_locked()`` and one-shot
+          fallback open ``self.artifact_path`` with ``os.open()``, verify ``os.fstat(fd)`` matches the
+          validated identity tuple, and pass ``/proc/self/fd/<fd>`` via ``pass_fds=(fd,)`` so ``addr2line``
+          can never open a replaced ELF at the same path.
+        - Residual window: if the ELF on disk is replaced *after* ``resolve_source_line()`` returns the
+          result dict to the caller (or swapped and swapped back to an identical stat/fingerprint/Build-ID
+          tuple), the already-returned dict reflects the ELF generation verified at return time.
         """
         """Exact source position of a link-time code address from the DWARF line table (.debug_line).
 
@@ -427,11 +428,26 @@ class DwarfIndex:
             fb_ok = False
             for timeout in (15, 60):
                 try:
-                    proc = subprocess.run(
-                        ["addr2line", "-i", "-f", "-C", "-e", path, f"0x{link_time_pc:x}"],
-                        capture_output=True, text=True, timeout=timeout,
-                        cwd=os.path.dirname(path) or None,
-                    )
+                    if os.path.isdir("/proc/self/fd"):
+                        pin_fd = os.open(path, os.O_RDONLY)
+                        try:
+                            st_pin = os.fstat(pin_fd)
+                            if (int(st_pin.st_dev), int(st_pin.st_ino), int(st_pin.st_size), int(st_pin.st_mtime_ns)) != ident_before[1:5]:
+                                continue  # ELF replaced between _stat_file_identity() and open() -> retry cleanly
+                            proc = subprocess.run(
+                                ["addr2line", "-i", "-f", "-C", "-e", f"/proc/self/fd/{pin_fd}", f"0x{link_time_pc:x}"],
+                                pass_fds=(pin_fd,),
+                                capture_output=True, text=True, timeout=timeout,
+                                cwd=os.path.dirname(path) or None,
+                            )
+                        finally:
+                            os.close(pin_fd)
+                    else:
+                        proc = subprocess.run(
+                            ["addr2line", "-i", "-f", "-C", "-e", path, f"0x{link_time_pc:x}"],
+                            capture_output=True, text=True, timeout=timeout,
+                            cwd=os.path.dirname(path) or None,
+                        )
                 except subprocess.TimeoutExpired:
                     continue  # timeout is infrastructure error, never negatively cached
                 except Exception:
@@ -1069,15 +1085,38 @@ class _PersistentAddr2Line:
         was_running = self._proc is not None
         self._close_locked()
         try:
-            self._proc = subprocess.Popen(
-                ["addr2line", "-a", "-i", "-f", "-C", "-e", self.path],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=0,
-                cwd=os.path.dirname(self.path) or None,
-                preexec_fn=_low_priority_preexec if hasattr(os, "nice") else None,
-            )
+            if os.path.isdir("/proc/self/fd"):
+                pin_fd = os.open(self.path, os.O_RDONLY)
+                try:
+                    st_pin = os.fstat(pin_fd)
+                    if self.file_identity is not None and (
+                        int(st_pin.st_dev), int(st_pin.st_ino), int(st_pin.st_size), int(st_pin.st_mtime_ns)
+                    ) != self.file_identity[1:5]:
+                        self._retired = True
+                        self._close_locked()
+                        return None
+                    self._proc = subprocess.Popen(
+                        ["addr2line", "-a", "-i", "-f", "-C", "-e", f"/proc/self/fd/{pin_fd}"],
+                        pass_fds=(pin_fd,),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        bufsize=0,
+                        cwd=os.path.dirname(self.path) or None,
+                        preexec_fn=_low_priority_preexec if hasattr(os, "nice") else None,
+                    )
+                finally:
+                    os.close(pin_fd)
+            else:
+                self._proc = subprocess.Popen(
+                    ["addr2line", "-a", "-i", "-f", "-C", "-e", self.path],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                    cwd=os.path.dirname(self.path) or None,
+                    preexec_fn=_low_priority_preexec if hasattr(os, "nice") else None,
+                )
             self._buf.clear()
             # Post-start TOCTOU revalidation: if ELF was replaced between pre-check and open, discard & retire
             if not self._matches_disk_identity():

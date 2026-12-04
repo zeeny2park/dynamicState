@@ -1376,6 +1376,15 @@ class HeapWalker:
           and ``arena`` lies outside ``[hbase, hbase + layout.heap_max_size)``. Their first chunk starts at
           ``(hbase + sizeof(heap_info) + 15) & ~15``.
         """
+        # Guard LP64 little-endian struct heap_info unpacking against unverified/unsupported ABIs
+        abi = getattr(self, "abi", None)
+        if abi is not None:
+            ptr_sz = getattr(abi, "pointer_size", 8)
+            endian = getattr(abi, "endianness", "little")
+            arch = getattr(abi, "arch", "")
+            if ptr_sz != 8 or endian != "little" or (arch and arch not in SUPPORTED_ARCHITECTURES):
+                return None, f"unsupported ABI for glibc non-main heap_info layout (arch={arch}, ptr={ptr_sz}, endian={endian})"
+
         prev_ptr = None
         if verify_header:
             hb = self.reader.read(hbase, 32)

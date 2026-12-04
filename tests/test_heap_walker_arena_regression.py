@@ -306,5 +306,18 @@ class TestHeapWalkerArenaRegression(unittest.TestCase):
         self.assertIsNone(layout_for_version((0, 0)))
 
 
+
+    def test_04_unsupported_abi_pointer_size_or_endianness_fails_closed(self):
+        """Non-LP64 or big-endian ABI must fail closed in _non_main_heap_first_chunk()."""
+        from types import SimpleNamespace
+        layout = layout_for_version((2, 36))
+        w = HeapWalker.__new__(HeapWalker)
+        w.reader = _StubMemReader({})
+        w.abi = SimpleNamespace(arch="armv7l", pointer_size=4, endianness="little")
+        fc, err = w._non_main_heap_first_chunk(0x7F0004000000, 0x7F0004000020, layout, verify_header=True)
+        self.assertIsNone(fc)
+        self.assertIsNotNone(err)
+        self.assertIn("unsupported ABI", err)
+
 if __name__ == "__main__":
     unittest.main()

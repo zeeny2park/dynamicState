@@ -183,6 +183,7 @@ class TestCIWorkflowParity(unittest.TestCase):
         self.assertIn("scripts/run_test_baseline.sh", all_run_commands)
         self.assertIn("python3 scripts/run_unittest.py tests/test_ci_workflow_parity.py", all_run_commands)
         self.assertIn("python3 -m benchmarks.capture_benchmark --smoke", all_run_commands)
+        self.assertIn("tests/test_heap_walker_arena_regression.py", all_run_commands)
 
     def test_gdb92_workflow_yaml_syntax_and_schema(self):
         """Validate YAML syntax and structural schema of gdb92.yml using PyYAML."""
